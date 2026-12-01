@@ -228,6 +228,9 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); ou
   opacity: 0; pointer-events: none; transition: .2s; z-index: 20; max-width: calc(100% - 32px);
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+#toast.has-action { width: max-content; display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 16px; }
+#toast.has-action.show { pointer-events: auto; }
+.toast-action { background: none; border: 0; color: var(--bg); font: inherit; font-weight: 700; text-decoration: underline; min-height: 40px; padding: 8px 10px; cursor: pointer; }
 
 /* Drive chip */
 .top-right { display: flex; align-items: center; gap: 4px; }

@@ -2,6 +2,16 @@
 
 Earlier versions are described in the git log (each release commit starts with its version).
 
+## 2.22.0
+- **Undo after ticking:** ticking an item shows "Undo" for a few seconds, so a stray touch can be put right even with
+  ticked items hidden.
+- **Remove any item from the list:** "Remove from list" is now on every item's sheet, not only hand-added ones. Items
+  from the meal plan stay off when the list is regenerated. Undo puts it back. The row's button is now ⋯ instead of $.
+- **Unit prices:** the item sheet shows the price per 100 g / 100 ml (or each) as you type the amount and price, and
+  the last one paid for that ingredient to compare. Priced rows show it too.
+- **Branches easier to find:** the Aisle box has a "Branches…" link to Settings, where a store with more than one
+  branch gets per-branch aisles and a "Shopping at" choice on the list.
+
 ## 2.21.3
 - The sign-in helper actually works now: the page's security rule (connect-src) didn't list meals.feralservers.au, so
   the phone's browser blocked every request to it ("Couldn't reach the sign-in helper" after coming back from Google).

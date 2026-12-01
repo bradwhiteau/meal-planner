@@ -1047,6 +1047,95 @@
     t.eq('The Butcher never changed', heads('Butcher'), ['Meat']);
   });
 
+  scenario('Trolley: Undo a tick, remove any item, unit prices, branches link (2.22.0)', async (c, t) => {
+    // Brad's weekend shop: a stray touch ticked things that then vanished (ticked hidden), there was no way to take a
+    // planned item off the list, and prices for different pack sizes couldn't be compared.
+    await c.importJson(patch({
+      ingredients: [mk('corn', { name: 'Cornflour', defaultUnit: 'g', store: 'Supermarket', aisle: '7', location: 'Pantry Shelf 1' }),
+        mk('oil', { name: 'Olive oil', defaultUnit: 'ml', store: 'Supermarket', aisle: '4', location: 'Pantry Shelf 1' }),
+        mk('chk', { name: 'Chicken thigh', defaultUnit: 'g', store: 'Butcher', aisle: 'Meat', location: 'Fridge' }),
+        mk('junk', { name: 'Junk price', defaultUnit: 'g', store: 'Supermarket', aisle: '', unitPrice: { unit: 5, per: 'cheap' } })],
+      recipes: [mk('tm', { name: 'Tuna mornay', servings: 1, proteinPerServingG: 55, lactose: 'contains', tags: [], method: '',
+        ingredients: [{ ingredientId: 'corn', qty: 15, unit: 'g' }, { ingredientId: 'oil', qty: 750, unit: 'ml' }] }),
+        mk('cs', { name: 'Chicken stew', servings: 1, proteinPerServingG: 50, lactose: 'none', tags: [], method: '', ingredients: [{ ingredientId: 'chk', qty: 600, unit: 'g' }] })],
+      weekPlans: [weekPlan('tw0', 0, { 6: { dinner: { recipeId: 'tm', servings: 1, cook: null } } }),
+        weekPlan('tw1', 1, { 0: { dinner: { recipeId: 'cs', servings: 1, cook: null } } })],
+      shoppingItems: [mk('foil', { weekStart: day(0), ingredientId: null, text: 'Foil', qty: 1, unit: 'roll', store: 'Supermarket', aisle: '9', checked: false, manual: true, removed: 'yes' })],
+    }));
+    t.ok('A bad unitPrice from a file is dropped', !('unitPrice' in (await c.all('ingredients')).find(i => i.id === 'junk')));
+    t.ok('…and a removed flag that isn\'t true', !('removed' in (await c.all('shoppingItems')).find(i => i.id === 'foil')));
+    const line = async (id, week = day(0)) => (await c.all('shoppingItems')).find(i => i.ingredientId === id && i.weekStart === week);
+    await c.shop(day(0)); await c.click('[data-action="regenerate"]', 300);
+    const cornId = (await line('corn')).id;
+
+    // Undo a tick
+    await c.click('[data-action="hide-ticked"]', 60);
+    await c.click(`[data-action="tick"][data-id="${cornId}"]`, 150);
+    t.eq('Ticked, with ticked items hidden: the line goes', c.shopText('Cornflour'), '(no line)');
+    t.has('…and the toast offers Undo', c.toast(), 'Cornflour ticked');
+    t.ok('…the larder got it', (await c.larder()).includes('corn:15g@Pantry Shelf 1'), await c.larder());
+    await c.click('#toast .toast-action', 100);
+    t.ok('Undo: the line is back, unticked', c.shopRow('Cornflour') && !c.shopRow('Cornflour').querySelector('.shop-item.checked'), c.shopText('Cornflour'));
+    t.ok('…and out of the larder again', !(await c.larder()).some(x => x.startsWith('corn:15g')), await c.larder());
+    t.ok('…the toast is gone', !c.$('#toast').classList.contains('show'));
+    await c.click('[data-action="hide-ticked"]', 60);
+
+    // Remove a planned item, Undo, remove again, regenerate
+    await c.click(`[data-action="edit-item"][data-id="${cornId}"]`, 60);
+    t.has('A planned item\'s sheet can remove it', c.modalText(), 'Remove from list');
+    await c.click('#modal [data-action="delete-item"]', 100);
+    t.eq('Removed: off the list', c.shopText('Cornflour'), '(no line)');
+    t.eq('…kept as removed, so Regenerate knows', (await line('corn')).removed, true);
+    t.has('…with Undo', c.toast(), 'Cornflour removed from the list');
+    await c.click('#toast .toast-action', 100);
+    t.ok('Undo brings it back', !!c.shopRow('Cornflour') && !(await line('corn')).removed);
+    await c.click(`[data-action="edit-item"][data-id="${cornId}"]`, 60);
+    await c.click('#modal [data-action="delete-item"]', 100);
+    await c.click('[data-action="regenerate"]', 300);
+    t.eq('Regenerate leaves a removed item off', c.shopText('Cornflour'), '(no line)');
+    t.has('…and the count leaves it out', c.$('.totals').innerText, 'of 2');
+    await c.shop(day(7)); await c.click('[data-action="regenerate"]', 300);
+    t.eq('Next week\'s list (which takes in this week\'s) keeps it off too', c.shopText('Cornflour'), '(no line)');
+    t.ok('…while the rest moved over', !!c.shopRow('Olive oil') && !!c.shopRow('Chicken thigh') && !!c.shopRow('Foil'));
+
+    // Remove a hand-added item: it goes for good
+    await c.click('[data-action="edit-item"][data-id="foil"]', 60);
+    await c.click('#modal [data-action="delete-item"]', 100);
+    t.ok('A hand-added item is deleted', !(await c.all('shoppingItems')).some(i => i.id === 'foil'));
+
+    // Unit prices
+    await c.shop(day(7));
+    const oilId = (await line('oil', day(7))).id;
+    await c.click(`[data-action="edit-item"][data-id="${oilId}"]`, 60);
+    await c.set('#modal [data-m="draft.price"]', '6');
+    t.eq('Typing a price shows the price per 100 ml', c.$('#modal .unit-price').innerText, '$0.80/100 ml');
+    await c.set('#modal [data-m="draft.boughtQty"]', '1000');
+    t.eq('…and follows the amount bought', c.$('#modal .unit-price').innerText, '$0.60/100 ml');
+    await c.set('#modal [data-m="draft.boughtQty"]', '750');
+    await c.click('#modal [data-action="save-item"]', 100);
+    t.eq('Saved with the ingredient, to compare next time', (await c.all('ingredients')).find(i => i.id === 'oil').unitPrice, { unit: 'ml', per: 0.008 });
+    t.has('The row shows it', c.shopText('Olive oil'), '$0.80/100 ml');
+    await c.click(`[data-action="edit-item"][data-id="${oilId}"]`, 60);
+    t.eq('Reopened at the same price: no "last time" repeat', c.$('#modal .unit-price').innerText, '$0.80/100 ml');
+    await c.set('#modal [data-m="draft.boughtQty"]', '2000');
+    await c.set('#modal [data-m="draft.price"]', '14');
+    t.eq('A bigger bottle compares with the last one', c.$('#modal .unit-price').innerText, '$0.70/100 ml · last time $0.80/100 ml');
+    await c.click('#modal [data-action="close-modal"]', 60);
+    await c.click('[data-action="add-item"]');
+    await c.set('#modal [data-m="draft.text"]', 'Eggs dozen'); await c.set('#modal [data-m="draft.qty"]', '12'); await c.set('#modal [data-m="draft.price"]', '7.20');
+    t.eq('Counted things: price each', c.$('#modal .unit-price').innerText, '$0.60 each');
+
+    // Branches link
+    t.has('No branches yet: the Aisle box offers Branches…', c.modalText(), 'Branches…');
+    await c.click('#modal [data-action="branches-setup"]', 100);
+    t.ok('…which opens Settings at the branches box', c.$('#modal').hidden && c.d.activeElement === c.$('[data-setting="branches"]'));
+    await c.set('[data-setting="branches"]', 'Supermarket: Mundaring, Kalamunda');
+    await c.shop(day(7));
+    await c.click(`[data-action="edit-item"][data-id="${oilId}"]`, 60);
+    t.lacks('With branches, the link makes way for "Aisle at…"', c.modalText(), 'Branches…');
+    t.has('…', c.modalText(), 'Aisle at Mundaring');
+  });
+
   scenario('Flavours: WPI kept by flavour, any one makes the shake (2.18.0)', async (c, t) => {
     await c.importJson(patch({
       ingredients: [mk('wpi', { name: 'WPI', defaultUnit: 'g', store: 'Costco', aisle: '1', flavours: ['Chocolate', 'Vanilla'], location: 'Pantry Shelf 1' }),

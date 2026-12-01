@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.21.3';
+  const APP_VERSION = '2.22.0';
   const SCHEMA_VERSION = 1;
   const $ = (sel, el = document) => el.querySelector(sel);
 
@@ -479,7 +479,7 @@
   // lines move onto this list when it's generated, so they're counted here instead).
   const keepOf = ing => (ing && Number(ing.keepQty) > 0 && ing.keepUnit ? norm(Number(ing.keepQty), ing.keepUnit) : null);
   const keepPending = (ingredientId, unit, week) => S.shoppingItems
-    .filter(i => i.ingredientId === ingredientId && !i.checked && i.weekStart > week && Number(i.keepShort) > 0 && i.unit === unit)
+    .filter(i => i.ingredientId === ingredientId && !i.checked && !i.removed && i.weekStart > week && Number(i.keepShort) > 0 && i.unit === unit)
     .reduce((t, i) => t + Number(i.keepShort), 0);
   const keepLabel = ing => `keep at least ${fmtQty(Number(ing.keepQty), ing.keepUnit)}`;
   // Saves "Keep at least" from the Larder sheet onto the ingredient (blank or 0 clears it).
@@ -509,6 +509,26 @@
     if (pk && hasNum(ing.packPrice)) return round(pk.packs * Number(ing.packPrice), 2);
     return hasNum(ing.lastPrice) ? Number(ing.lastPrice) : null;
   }
+  // Unit price, the same measure whatever the pack: per 100 g or 100 ml, else per each (or tin, pack…).
+  // Kept as the price per base unit: { unit: 'g', per: 0.0125 }.
+  function unitPrice(price, qty, unit) {
+    if (!hasNum(price) || !(Number(qty) > 0)) return null;
+    const n = norm(Number(qty), unit);
+    return n.qty > 0 ? { unit: n.unit, per: Number(price) / n.qty } : null;
+  }
+  const unitPriceText = u => (!u ? '' : BASE[u.unit] ? `${money(u.per * 100)}/100 ${u.unit}` : u.unit === 'each' ? `${money(u.per)} each` : `${money(u.per)}/${u.unit}`);
+  // A line's unit price: what it cost (or is estimated at) over the amount bought.
+  function lineUnitPrice(it) {
+    const b = boughtOf(it);
+    return b ? unitPrice(it.price, b.qty, b.unit) : null;
+  }
+  // The sheet's unit-price line: this buy, and the last one of the same ingredient to compare.
+  function unitPriceLine(d, ing) {
+    const now = ing ? unitPrice(d.price, d.boughtQty, d.boughtUnit) : unitPrice(d.price, d.qty, d.unit);
+    const was = ing && ing.unitPrice;
+    const last = was && (!now || (was.unit === now.unit && unitPriceText(was) !== unitPriceText(now))) ? `last time ${unitPriceText(was)}` : '';
+    return [now ? `<b>${esc(unitPriceText(now))}</b>` : '', esc(last)].filter(Boolean).join(' · ');
+  }
   // One list for the next shop: generating a list for this week or a later one covers every meal still to come
   // from this week up to the end of that week, plus the top-ups. Earlier weeks' unbought lines are folded in:
   // their generated lines are recalculated here (and removed there), their hand-added lines move here. Ticked lines
@@ -518,18 +538,20 @@
   // The list to shop from: the earliest week from this one on with anything unbought (else this week).
   function shopListWeek() {
     const cur = mondayOf(ui.today);
-    const weeks = S.shoppingItems.filter(i => !i.checked && i.weekStart >= cur).map(i => i.weekStart).sort();
+    const weeks = S.shoppingItems.filter(i => !i.checked && !i.removed && i.weekStart >= cur).map(i => i.weekStart).sort();
     return weeks[0] || cur;
   }
   const sameManual = (a, b) => String(a.text || '').trim().toLowerCase() === String(b.text || '').trim().toLowerCase() && (a.unit || '') === (b.unit || '');
   function generateShopping(week) {
     const old = S.shoppingItems.filter(i => i.weekStart === week);
     const oldGen = new Map(old.filter(i => !i.manual).map(i => [i.ingredientId + '|' + i.unit, i]));
+    // Lines taken off the list by hand (removed: true) stay off this list, also when an earlier week's moves here.
+    const offList = new Set(S.shoppingItems.filter(i => i.weekStart < week && !i.manual && i.removed && !i.checked).map(i => i.ingredientId + '|' + i.unit));
     const items = [];
     for (const n of needsFor(week, shopFrom(week))) {
       const ing = byId('ingredients', n.ingredientId) || {}, key = n.ingredientId + '|' + n.unit, prev = oldGen.get(key);
       oldGen.delete(key);
-      if (prev && prev.checked) continue;          // bought: leave it alone
+      if (prev && (prev.checked || prev.removed)) continue;   // bought, or taken off the list: leave it alone
       const pk = packInfo(ing, n.qty, n.unit), was = prev && JSON.stringify(prev);
       // A new line's id comes from its week, ingredient and unit, so two shared phones make the same line.
       const line = Object.assign(prev || { id: `gen-${week}-${n.ingredientId}-${n.unit}`.slice(0, 100), checked: false }, {
@@ -537,7 +559,7 @@
         needGross: n.gross, larderQty: n.larder, packs: pk ? pk.packs : null, buyQty: pk ? pk.buyQty : null, buyUnit: pk ? pk.buyUnit : null,
         price: estimatePrice(ing, pk), store: ing.store || '', aisle: ing.aisle || '', isLocal: !!ing.isLocal, manual: false,
         forRecipes: [...n.recipes, ...(n.keepShort > 0 ? [keepLabel(ing)] : [])].join(', '), keepShort: n.keepShort || 0,
-      });
+      }, !prev && offList.has(key) ? { removed: true } : {});
       // Unchanged lines keep their timestamp: a regenerate on one phone mustn't undo a tick made on the other.
       if (JSON.stringify(line) !== was) items.push(line);
     }
@@ -553,8 +575,10 @@
     // Lines no longer needed go, except ticked ones: those were bought.
     remove('shoppingItems', [...[...oldGen.values()].filter(i => !i.checked).map(i => i.id), ...gone]);
     put('shoppingItems', items);
-    return S.shoppingItems.filter(i => i.weekStart === week).length;
+    return listFor(week).length;
   }
+  // A week's shopping list: every line except the ones taken off it by hand.
+  const listFor = week => S.shoppingItems.filter(i => i.weekStart === week && !i.removed);
   // What ticking a line puts in the larder: the amount bought if changed, else the packs suggested, else the line.
   function boughtOf(it) {
     if (Number(it.boughtQty) > 0 && it.boughtUnit) return { qty: Number(it.boughtQty), unit: it.boughtUnit };
@@ -611,6 +635,13 @@
     if (Object.keys(all).length) o.aisles = all; else delete o.aisles;
   }
   const aisleField = store => (branchesOf(store) ? `Aisle at ${branchAt(store)}` : 'Aisle');
+  // The aisle box in a sheet. A store without branches offers "Branches…" (to Settings), so per-branch aisles
+  // can be found from where aisles are typed.
+  const aisleInput = d => {
+    const box = `<input type="text" data-suggest="aisle" data-m="draft.aisle" value="${esc(d.aisle)}">`;
+    return branchesOf(d.store) || isViewer() ? field(esc(aisleField(d.store)), box)
+      : fieldWith('Aisle', `<button class="link" type="button" data-action="branches-setup">Branches…</button>`, box);
+  };
   // Store/aisle/local follow the ingredient, so fixing an ingredient fixes every list.
   function itemInfo(it) {
     const ing = it.ingredientId && byId('ingredients', it.ingredientId), src = ing || it;
@@ -987,7 +1018,7 @@
     const base = `meal-planner-${todayStr()}`;
     const slotIdx = s => SLOTS.indexOf(s);
     const logs = [...S.mealLogs].sort((a, b) => a.date.localeCompare(b.date) || slotIdx(a.slot) - slotIdx(b.slot) || a.createdAt.localeCompare(b.createdAt));
-    const shop = [...S.shoppingItems].sort((a, b) => a.weekStart.localeCompare(b.weekStart));
+    const shop = S.shoppingItems.filter(i => !i.removed).sort((a, b) => a.weekStart.localeCompare(b.weekStart));
     return [
       { name: `${base}.json`, text: exportJson(), type: 'application/json' },
       { name: `${base}-meal-log.csv`, text: toCsv(logs.map(mealRow), MEAL_COLS), type: 'text/csv' },
@@ -1025,6 +1056,7 @@
       cleanAisles(r);
       if (r.flavours != null) { r.flavours = Array.isArray(r.flavours) ? r.flavours.filter(x => isStr(x) && x.trim()) : []; if (!r.flavours.length) delete r.flavours; }
       if (r.lastFlavour != null && !isStr(r.lastFlavour)) delete r.lastFlavour;
+      if (r.unitPrice != null && !(isObj(r.unitPrice) && isStr(r.unitPrice.unit) && r.unitPrice.unit.trim() && Number(r.unitPrice.per) >= 0)) delete r.unitPrice;
       return true;
     },
     recipes: r => {
@@ -1058,6 +1090,7 @@
       if (r.pantryAdded != null && !(isObj(r.pantryAdded) && Number(r.pantryAdded.qty) > 0 && isStr(r.pantryAdded.unit))) delete r.pantryAdded;
       else if (r.pantryAdded && r.pantryAdded.location != null && !isStr(r.pantryAdded.location)) delete r.pantryAdded.location;
       if (r.flavour != null && !isStr(r.flavour)) delete r.flavour;
+      if (r.removed !== true) delete r.removed;
       cleanAisles(r);
       return true;
     },
@@ -1564,7 +1597,7 @@
     // Shopping: last week's, this week's and next week's lists, each only while something on it is unbought
     // (once a later list is generated it takes in the earlier ones); unticked items by store and aisle.
     for (const week of [addDays(mondayOf(today), -7), mondayOf(today), addDays(mondayOf(today), 7)]) {
-      const items = S.shoppingItems.filter(x => x.weekStart === week);
+      const items = listFor(week);
       if (!items.length || items.every(x => x.checked)) continue;
       const left = items.filter(x => !x.checked);
       out.push(`<h2>Shopping list, week of ${e(fmtDate(week))}</h2>
@@ -2169,7 +2202,7 @@
     return `<span class="si-need">need ${esc(fmtQty(gross, it.unit))}${larder ? ` · ${esc(fmtQty(it.larderQty, it.unit))} in larder` : ''}${keep ? ` · ${keep}` : ''}</span>`;
   }
   function renderShop() {
-    const week = ui.shopWeek, items = S.shoppingItems.filter(i => i.weekStart === week);
+    const week = ui.shopWeek, items = listFor(week);
     let html = `<div class="day">
       <button class="nav" data-action="shop-week" data-d="-7" aria-label="Previous week">‹</button>
       <div class="day-title"><div class="day-name">Shopping</div><div class="day-sub">Week of ${fmtDate(week)}${week > mondayOf(ui.today) ? ` · covers now to ${fmtDate(addDays(week, 6))}` : ''}</div></div>
@@ -2218,10 +2251,10 @@
           return `<div class="shop-row"><button class="shop-item ${it.checked ? 'checked' : ''}" data-action="tick" data-id="${it.id}">
             <span class="tick">${it.checked ? '✓' : ''}</span>
             <span class="si-main"><span class="si-name">${esc(x.name)}</span>
-              <span class="si-qty">${shopQty(it)}${x.isLocal ? ' · <span class="badge local">local</span>' : ''}${it.carried ? ' · carried over' : ''}${boughtFlavour(it) ? ` · ${esc(boughtFlavour(it))}` : ''}${x.aisleHint ? ` · <span class="si-hint">${esc(x.aisleHint)}</span>` : ''}</span>
+              <span class="si-qty">${shopQty(it)}${(u => (u && !(u.unit === 'each' && Number(it.price) === u.per) ? ` · <span class="si-unit">${esc(unitPriceText(u))}</span>` : ''))(lineUnitPrice(it))}${x.isLocal ? ' · <span class="badge local">local</span>' : ''}${it.carried ? ' · carried over' : ''}${boughtFlavour(it) ? ` · ${esc(boughtFlavour(it))}` : ''}${x.aisleHint ? ` · <span class="si-hint">${esc(x.aisleHint)}</span>` : ''}</span>
               ${shopNeed(it)}</span>
             ${it.price != null && it.price !== '' ? `<span class="si-price">${money(it.price)}</span>` : ''}</button>
-            <button class="si-more edit-only" data-action="edit-item" data-id="${it.id}" aria-label="Edit ${esc(x.name)}">$</button></div>`;
+            <button class="si-more edit-only" data-action="edit-item" data-id="${it.id}" aria-label="Edit ${esc(x.name)}">⋯</button></div>`;
         }).join('');
       }
       html += '</details>';
@@ -2459,7 +2492,8 @@
     // Chrome's typed-history suggestions get in the way of price and quantity fields.
     root.querySelectorAll('input:not([type=checkbox]):not([type=file])').forEach(i => { i.autocomplete = 'off'; });
   }
-  function openModal(m) { ui.modal = m; renderModal(); }
+  // A sheet opening clears any toast, so an Undo can't sit over the sheet's buttons.
+  function openModal(m) { ui.modal = m; $('#toast').classList.remove('show'); renderModal(); }
   function closeModal() { ui.modal = null; render(); }
   // Sheet layout (STYLE.md): title (✎ beside it edits the thing itself), fields, at most one short hint line, then one
   // big primary button and a quiet footer: a red delete-type action on the left, Cancel (and any other text action) on the right.
@@ -2598,7 +2632,7 @@
       return `<h2>${esc(d.name || 'Ingredient')}</h2>
         ${field('Name', `<input type="text" data-m="draft.name" value="${esc(d.name)}">`)}
         <div class="row">${field('Store', storeSelect('draft.store', d.store))}
-          ${field(aisleField(d.store), `<input type="text" data-suggest="aisle" data-m="draft.aisle" value="${esc(d.aisle)}">`)}</div>
+          ${aisleInput(d)}</div>
         <div class="row">${field('Larder location', locationSelect('draft.location', d.location || ''))}
           ${field('Recipe unit', `<input type="text" data-m="draft.defaultUnit" value="${esc(d.defaultUnit)}">`)}</div>
         <div class="row">${field('Pack size', `<input type="number" inputmode="decimal" data-m="draft.packQty" data-type="num" data-rerender value="${esc(d.packQty == null ? '' : d.packQty)}" placeholder="e.g. 1">`)}
@@ -2620,8 +2654,9 @@
           <div class="row">${field('Qty', `<input type="number" inputmode="decimal" data-m="draft.qty" data-type="num" value="${esc(d.qty == null ? '' : d.qty)}">`)}
             ${field('Unit', `<input type="text" data-m="draft.unit" value="${esc(d.unit)}">`)}
             ${field('Price ($)', `<input type="number" inputmode="decimal" step="0.01" data-m="draft.price" data-type="num" value="${esc(d.price == null ? '' : d.price)}">`)}</div>
+          <p class="hint unit-price">${unitPriceLine(d, null)}</p>
           <div class="row">${field('Store', storeSelect('draft.store', d.store))}
-            ${field(aisleField(d.store), `<input type="text" data-suggest="aisle" data-m="draft.aisle" value="${esc(d.aisle)}">`)}</div>
+            ${aisleInput(d)}</div>
           <label class="toggle"><input type="checkbox" data-m="draft.isLocal" ${d.isLocal ? 'checked' : ''}> Local</label>
           ${hint('If it matches an ingredient, ticking puts it in the larder.')}
           ${sheetFoot('save-item', 'Save', { del: m.id ? delLink('delete-item', 'Remove from list') : '' })}`;
@@ -2634,13 +2669,14 @@
         <div class="row">${field('Bought', `<input type="number" inputmode="decimal" data-m="draft.boughtQty" data-type="num" value="${esc(d.boughtQty == null ? '' : d.boughtQty)}">`)}
           ${field('Unit', unitSelect('draft.boughtUnit', ing, d.boughtUnit || ''))}
           ${field('Price ($)', `<input type="number" inputmode="decimal" step="0.01" data-m="draft.price" data-type="num" value="${esc(d.price == null ? '' : d.price)}">`)}</div>
+        <p class="hint unit-price">${unitPriceLine(d, ing)}</p>
         <div class="row">${field('Store', storeSelect('draft.store', d.store))}
-          ${field(aisleField(d.store), `<input type="text" data-suggest="aisle" data-m="draft.aisle" value="${esc(d.aisle)}">`)}</div>
+          ${aisleInput(d)}</div>
         <div class="row">${field('Larder location', locationSelect('draft.location', d.location || ''))}
           ${flavoursOf(ing).length ? field('Flavour', `<input type="text" data-suggest="flavour" data-m="draft.flavour" value="${esc(d.flavour || '')}" placeholder="e.g. Chocolate">`) : ''}</div>
         <label class="toggle"><input type="checkbox" data-m="draft.isLocal" ${d.isLocal ? 'checked' : ''}> Local</label>
         ${hint('Price is what this line cost. The rest is saved to the ingredient for future lists.')}
-        ${sheetFoot('save-item', 'Save')}`;
+        ${sheetFoot('save-item', 'Save', { del: delLink('delete-item', 'Remove from list') })}`;
     },
     pantry(m) {
       const d = m.draft;
@@ -2782,6 +2818,12 @@
   const actions = {
     view(el) { ui.view = el.dataset.view; ui.modal = null; if (ui.view === 'today') ui.date = ui.today; if (ui.view === 'shop') ui.shopWeek = shopListWeek(); render(); window.scrollTo(0, 0); },
     menu() { openModal({ type: 'menu' }); },
+    // From an aisle box: Settings, at the branches box.
+    'branches-setup'() {
+      ui.view = 'settings'; ui.modal = null; render();
+      const box = $('[data-setting="branches"]');
+      if (box) { box.scrollIntoView({ block: 'center' }); box.focus(); }
+    },
     'suggest-pick'(el) {
       const box = el.parentElement, input = box.previousElementSibling;
       box.remove();
@@ -3017,21 +3059,32 @@
     },
     'hide-ticked'() { ui.hideTicked = !ui.hideTicked; render(); },
     'shop-fold-all'() {
-      const stores = shopStoresIn(S.shoppingItems.filter(i => i.weekStart === ui.shopWeek)), closed = shopClosed();
+      const stores = shopStoresIn(listFor(ui.shopWeek)), closed = shopClosed();
       const anyOpen = stores.some(st => !closed.includes(st));
       setShopClosed(anyOpen ? closed.concat(stores) : closed.filter(st => !stores.includes(st)));
       render();
     },
     tick(el) {
       const it = byId('shoppingItems', el.dataset.id);
+      if (!it) return;
       it.checked = !it.checked;
       if (it.checked) larderIn(it); else larderOut(it);
       put('shoppingItems', it);
       // The last item in a store ticked: fold the store away, so the next one is easy to find.
-      const store = shopBucket(it);
-      if (it.checked && S.shoppingItems.filter(i => i.weekStart === it.weekStart && shopBucket(i) === store).every(i => i.checked)) setShopOpen(store, false);
+      const store = shopBucket(it), fold = it.checked && listFor(it.weekStart).filter(i => shopBucket(i) === store).every(i => i.checked);
+      if (fold) setShopOpen(store, false);
       if (navigator.vibrate) try { navigator.vibrate(15); } catch (e) { /* ignore */ }
       render();
+      // A tick can be a stray touch, and with ticked items hidden it vanishes: Undo puts it back where it was.
+      if (it.checked) {
+        toast(`${itemInfo(it).name} ticked`, 5000, { label: 'Undo', run: () => {
+          const x = byId('shoppingItems', it.id);
+          if (!x || !x.checked) return;
+          x.checked = false; larderOut(x); put('shoppingItems', x);
+          if (fold) setShopOpen(store, true);
+          render();
+        } });
+      }
     },
     'add-item'() {
       openModal({ type: 'item', id: null, draft: { text: '', qty: null, unit: '', price: null, store: settings.stores[settings.stores.length - 1] || '', aisle: '', isLocal: false } });
@@ -3074,6 +3127,8 @@
             const packsBought = norm(b.qty, b.unit).qty / norm(ing.packQty, ing.packUnit).qty;
             ing.packPrice = round(Number(d.price) / Math.max(packsBought, 0.001), 2);
           } else ing.lastPrice = Number(d.price);
+          const u = b && unitPrice(d.price, b.qty, b.unit);
+          if (u) ing.unitPrice = { unit: u.unit, per: round(u.per, 6) };
         }
         put('ingredients', ing);
         // The flavour bought: kept on the line, and remembered as the one to expect next time.
@@ -3091,11 +3146,30 @@
         const known = ingByName(d.text);
         Object.assign(it, known ? { ingredientId: known.id, text: null } : { text: d.text.trim(), store: d.store, isLocal: !!d.isLocal });
         if (!known) setAisleAt(it, d.store, d.aisle);
-        if (known && hasNum(d.price)) { known.lastPrice = Number(d.price); put('ingredients', known); }
+        if (known && hasNum(d.price)) {
+          known.lastPrice = Number(d.price);
+          const u = unitPrice(d.price, d.qty, d.unit);
+          if (u) known.unitPrice = { unit: u.unit, per: round(u.per, 6) };
+          put('ingredients', known);
+        }
       }
       put('shoppingItems', it); closeModal();
     },
-    'delete-item'() { remove('shoppingItems', ui.modal.id); closeModal(); },
+    'delete-item'() {
+      const it = byId('shoppingItems', ui.modal.id), name = itemInfo(it).name;
+      closeModal();
+      // Hand-added lines go. Lines from the plan are marked removed instead, so Regenerate doesn't bring them back.
+      const was = clone(it);
+      if (it.checked) { larderOut(it); it.checked = false; }
+      if (it.manual) remove('shoppingItems', it.id); else { it.removed = true; put('shoppingItems', it); }
+      render();
+      toast(`${name} removed from the list`, 5000, { label: 'Undo', run: () => {
+        const back = clone(was);
+        delete back.pantryAdded;
+        if (back.checked) larderIn(back);
+        put('shoppingItems', back); render();
+      } });
+    },
 
     // Pantry
     'pantry-step'(el) {
@@ -3363,8 +3437,18 @@
 
   // ---------- toast ----------
   let toastTimer;
-  function toast(msg, ms = 3000) {
-    const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  // An optional action ({ label, run }) shows as a button on the toast (Undo), for as long as the toast is up.
+  function toast(msg, ms = 3000, action = null) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.classList.toggle('has-action', !!action);
+    if (action) {
+      const b = document.createElement('button');
+      b.className = 'toast-action'; b.type = 'button'; b.textContent = action.label;
+      b.addEventListener('click', e => { e.stopPropagation(); t.classList.remove('show'); clearTimeout(toastTimer); action.run(); });
+      t.append(' ', b);
+    }
+    t.classList.add('show');
     clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), ms);
   }
 
@@ -3442,6 +3526,12 @@
     if (el.dataset.m && ui.modal) {
       const v = el.type === 'checkbox' ? el.checked : el.dataset.type === 'num' ? (el.value === '' ? null : Number(el.value)) : el.value;
       setPath(ui.modal, el.dataset.m, v);
+      // The unit price follows the amount and price as they're typed (no redraw, so the keyboard stays up).
+      const up = ui.modal.type === 'item' && $('#modal .unit-price');
+      if (up && /^draft\.(price|qty|unit|boughtQty|boughtUnit)$/.test(el.dataset.m)) {
+        const d = ui.modal.draft;
+        up.innerHTML = unitPriceLine(d, d.ingredientId && byId('ingredients', d.ingredientId));
+      }
       // Selects always redraw the sheet; text fields only when a hook filled in another field.
       // Redraw after the tap that caused the change has moved focus, then put focus back.
       if (e.type === 'change' && el.dataset.rerender !== undefined && (onModalChange(el.dataset.m) || el.tagName === 'SELECT')) {

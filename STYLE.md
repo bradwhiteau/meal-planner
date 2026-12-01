@@ -50,7 +50,8 @@ Use them for new sheets rather than writing buttons by hand.
 
 - Sections fold (stores on the shopping list, locations in the larder); the fold is remembered on the device.
 - A section heading carries a count and, when something inside needs attention, a ⚠ in the matching colour.
-- One tap for the common action (Eaten, tick an item); everything else sits behind ⋯ or the $ / sheet.
+- One tap for the common action (Eaten, tick an item); everything else sits behind ⋯ or a sheet. A one-tap action that
+  hides or changes something offers Undo on its toast (ticking an item, removing one).
 - Tap targets at least 40 px tall.
 
 ## Checking a change
