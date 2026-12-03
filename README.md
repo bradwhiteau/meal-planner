@@ -51,9 +51,9 @@ Google will warn that the app isn't verified (it's your own, in Testing mode): t
 - **Moving things in the Larder:** tap an item (or a 🍲 prepared meal), then **Move**. Pick how many with − / + (or **All**),
   then tap where it's going. It joins what's already there; prepared meals keep their cook date.
 - **Flavours:** an ingredient can list flavours (Edit ingredient → **Flavours**, one per line), e.g. WPI: Chocolate, Vanilla.
-  The Larder keeps each flavour separately, and any of them makes the recipe: eating takes from the flavour with the
-  least left, and the eaten meal shows which, with a choice to change it. On the shopping list, the **$** sheet says
-  which flavour you bought (a new one joins the list) and it's remembered for next time.
+  The Larder keeps each flavour separately, and any of them makes the recipe. With more than one in stock, Eaten asks
+  which you had (the one with least left is picked); the eaten meal can still change it. On the shopping list, the **$**
+  sheet says which flavour you bought (a new one joins the list) and it's remembered for next time.
 - **Use by / best before:** optional dates on a larder row (tap it to set them). Within 3 days of either, or past best
   before, the row shows in bold amber; past use by, bold red. The location heading shows a ⚠, and the Meal Planner Now
   doc lists them under "Use soon or check".

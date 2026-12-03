@@ -1160,6 +1160,11 @@
     await c.go(day(0));
     await c.click(c.card('breakfast').querySelector('[data-action="eat"][data-item="sh"]'), 150);
     t.eq('The shake took 40 g of Chocolate (the one with less left)', await stock(), ['Chocolate:460', 'Vanilla:1000']);
+    // Two flavours in stock: Eaten asks which, with the guess picked (2.23.0). Not for oats.
+    t.has('Eaten asks which WPI', c.modalText(), 'Which WPI?');
+    t.eq('…offering both flavours, Chocolate picked', c.$$('#modal [data-key="picks.0.chosen"]').map(b => b.innerText + (b.classList.contains('on') ? '*' : '')), ['Chocolate*', 'Vanilla']);
+    await c.click('#modal [data-action="close-modal"]', 80);
+    t.eq('Cancel keeps the guess', await stock(), ['Chocolate:460', 'Vanilla:1000']);
     const pick = () => c.card('breakfast').querySelector('select[data-flavour-log]');
     t.eq('The eaten shake says which flavour it took', pick() && pick().value, 'Chocolate');
     t.ok('…but not for oats, which has no flavours', !c.card('breakfast').querySelector('select[data-ing="oats"]'));
@@ -1168,6 +1173,14 @@
     t.eq('…and the card now says Vanilla', pick().value, 'Vanilla');
     await c.click(c.card('breakfast').querySelector('[data-action="undo-log"]'), 150);
     t.eq('Undo puts the Vanilla back', await stock(), ['Chocolate:500', 'Vanilla:1000']);
+    // Picking Vanilla in the sheet takes Vanilla instead.
+    await c.click(c.card('breakfast').querySelector('[data-action="eat"][data-item="sh"]'), 150);
+    await c.click('#modal [data-key="picks.0.chosen"][data-value="Vanilla"]', 40);
+    await c.click('#modal [data-action="save-flavours"]', 150);
+    t.eq('Picking Vanilla when eating takes Vanilla', await stock(), ['Chocolate:500', 'Vanilla:960']);
+    t.eq('…and the card says Vanilla', pick() && pick().value, 'Vanilla');
+    await c.click(c.card('breakfast').querySelector('[data-action="undo-log"]'), 150);
+    t.eq('Undo puts it back', await stock(), ['Chocolate:500', 'Vanilla:1000']);
 
     // Shopping: say which flavour was bought; a new one joins the list.
     await c.shop(day(0));
@@ -1194,6 +1207,22 @@
     await c.click('#modal [data-action="save-ingredient"]', 80);
     wpi = (await c.all('ingredients')).find(i => i.id === 'wpi');
     t.eq('…and saves them from there', wpi.flavours, ['Chocolate', 'Vanilla']);
+  });
+
+  scenario('Flavours: one flavour in stock, no question (2.23.0)', async (c, t) => {
+    await c.importJson(patch({
+      ingredients: [mk('wpi', { name: 'WPI', defaultUnit: 'g', store: 'Costco', aisle: '1', flavours: ['Chocolate', 'Vanilla'], location: 'Pantry Shelf 1' })],
+      recipes: [mk('shake', { name: 'WPI shake', servings: 1, proteinPerServingG: 36, lactose: 'low', tags: [], method: '', isShake: true,
+        ingredients: [{ ingredientId: 'wpi', qty: 40, unit: 'g' }] })],
+      pantryItems: [mk('p1', { ingredientId: 'wpi', qty: 0, unit: 'g', location: 'Pantry Shelf 1', flavour: 'Chocolate' }),
+        mk('p2', { ingredientId: 'wpi', qty: 1000, unit: 'g', location: 'Pantry Shelf 1', flavour: 'Vanilla' })],
+      weekPlans: [weekPlan('w0', 0, { 0: { breakfast: [{ id: 'sh', recipeId: 'shake', servings: 1, cook: null }] } })],
+    }));
+    await c.go(day(0));
+    await c.click(c.card('breakfast').querySelector('[data-action="eat"][data-item="sh"]'), 150);
+    t.ok('Only Vanilla in stock: Eaten doesn\'t ask', c.$('#modal').hidden);
+    const stock = (await c.all('pantryItems')).map(p => `${p.flavour}:${p.qty}`).sort();
+    t.eq('…and takes Vanilla', stock, ['Chocolate:0', 'Vanilla:960']);
   });
 
   scenario('Use by: dates on larder stock, amber when close, red past use-by (2.19.0)', async (c, t) => {

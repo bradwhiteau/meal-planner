@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.22.0';
+  const APP_VERSION = '2.23.0';
   const SCHEMA_VERSION = 1;
   const $ = (sel, el = document) => el.querySelector(sel);
 
@@ -357,6 +357,7 @@
       if (used.length) log.pantryUsed = used;
     }
     put('mealLogs', log);
+    return log;
   }
 
   // ---------- shopping list ----------
@@ -747,6 +748,38 @@
     const unit = norm(1, mine[0].unit).unit, amt = mine.reduce((t, u) => t + norm(Number(u.qty) || 0, u.unit).qty, 0);
     mine.forEach(u => pantryAdd(u.ingredientId, u.qty, u.unit, isStr(u.location) ? u.location : undefined, flv(u)));
     rec.pantryUsed = [...used.filter(u => u.ingredientId !== ingredientId), ...pantryTake(ingredientId, amt, unit, undefined, flavour)];
+  }
+  // Eaten: when a meal took an ingredient that had more than one flavour in stock, ask which one it was. The guess
+  // (least left) is already taken; the sheet only switches it. `target` names the record: {log} or {cook: date/slot/item}.
+  function flavourRec(target) {
+    if (target.log) return byId('mealLogs', target.log);
+    const { plan, i } = locateDay(target.cook.date), sl = i >= 0 && findItem(plan.days[i], target.cook.slot, target.cook.item);
+    return sl && sl.cooked;
+  }
+  function saveFlavourRec(target, rec) {
+    if (target.log) put('mealLogs', rec); else put('weekPlans', locateDay(target.cook.date).plan);
+  }
+  function flavourChoices(rec) {
+    const picks = [];
+    for (const id of new Set((rec && rec.pantryUsed || []).map(u => u.ingredientId))) {
+      const ing = byId('ingredients', id);
+      if (!ing || !flavoursOf(ing).length) continue;
+      // A flavour was in stock before eating if some is left or some was just taken from it.
+      const had = new Set([...S.pantryItems.filter(p => p.ingredientId === id && Number(p.qty) > 0).map(flv),
+        ...rec.pantryUsed.filter(u => u.ingredientId === id && Number(u.qty) > 0).map(flv)]);
+      if (had.size < 2) continue;
+      const options = [...flavoursOf(ing).filter(f => had.has(f)), ...[...had].filter(f => f && !flavoursOf(ing).includes(f)), ...(had.has('') ? [''] : [])];
+      picks.push({ ingredientId: id, options, chosen: flavourTaken(rec, id) });
+    }
+    return picks;
+  }
+  // Opens the sheet if there's a choice to make; says whether it did.
+  function askFlavours(target) {
+    if (isViewer()) return false;
+    const picks = flavourChoices(flavourRec(target));
+    if (!picks.length) return false;
+    openModal({ type: 'flavours', target, picks });
+    return true;
   }
   // The flavour a meal mostly took of an ingredient.
   function flavourTaken(rec, ingredientId) {
@@ -2544,6 +2577,14 @@
         ${body}
         ${sheetFoot('save-slot', 'Save', { del: m.item ? delLink('clear-slot', 'Remove from plan') : '' })}`;
     },
+    flavours(m) {
+      const name = id => (byId('ingredients', id) || {}).name || 'it';
+      const one = m.picks.length === 1;
+      return `<h2>Which ${one ? esc(name(m.picks[0].ingredientId)) : 'flavours'}?</h2>
+        ${m.picks.map((p, n) => `${one ? '' : `<p class="field-head">${esc(name(p.ingredientId))}</p>`}<div class="seg" style="margin-top:12px">${p.options.map(o =>
+          `<button class="${o === p.chosen ? 'on' : ''}" data-action="modal-pick" data-key="picks.${n}.chosen" data-value="${esc(o)}">${o ? esc(o) : 'Not set'}</button>`).join('')}</div>`).join('')}
+        ${sheetFoot('save-flavours', 'Save')}`;
+    },
     cook(m) {
       const r = byId('recipes', m.recipeId), rest = Math.max(0, m.made - m.eatNow);
       const placed = Object.values(m.alloc).reduce((t, n) => t + n, 0);
@@ -2808,7 +2849,8 @@
       const eatNow = Math.min(r.servings, amt);
       if (amt - eatNow > 0) return openCook(date, slot, item, r.recipe, amt, eatNow);
       doCook(date, slot, item, r.recipe, amt, eatNow, {});
-      return render();
+      if (!askFlavours({ cook: { date, slot, item } })) render();
+      return;
     }
     const taken = takePortions(r.recipe.id, r.servings);
     addLog({ slot, item, recipeId: r.recipe.id, servings: r.servings, proteinG: r.protein, planned: true, ...(taken.length ? { portionsUsed: taken } : {}) });
@@ -2887,7 +2929,7 @@
       if (placed !== rest) return toast(`Put away ${rest} portion${rest === 1 ? '' : 's'} (${placed} so far)`);
       doCook(m.date, m.slot, m.item, r, m.made, m.eatNow, m.alloc);
       closeModal();
-      toast(rest ? `${rest} portion${rest === 1 ? '' : 's'} into the larder` : 'Cooked');
+      if (!askFlavours({ cook: { date: m.date, slot: m.slot, item: m.item } })) toast(rest ? `${rest} portion${rest === 1 ? '' : 's'} into the larder` : 'Cooked');
     },
     'move-portions'(el) {
       const n = movePortions(el.dataset.recipe, Number(el.dataset.n), isFreezer, fridgeLoc());
@@ -2955,7 +2997,16 @@
         if (!String(m.text || '').trim()) return toast('Say what you ate');
         fields = { text: m.text.trim(), proteinG: m.proteinG };
       }
-      addLog({ ...fields, slot: m.slot, ...(m.extra ? {} : { item: m.item }), servings: n, planned: false, extra: m.extra });
+      const log = addLog({ ...fields, slot: m.slot, ...(m.extra ? {} : { item: m.item }), servings: n, planned: false, extra: m.extra });
+      closeModal();
+      askFlavours({ log: log.id });
+    },
+    'save-flavours'() {
+      const m = ui.modal, rec = flavourRec(m.target);
+      if (rec) {
+        m.picks.forEach(p => { if (p.chosen !== flavourTaken(rec, p.ingredientId)) switchFlavour(rec, p.ingredientId, p.chosen); });
+        saveFlavourRec(m.target, rec);
+      }
       closeModal();
     },
     'undo-log'(el) {

@@ -2,6 +2,11 @@
 
 Earlier versions are described in the git log (each release commit starts with its version).
 
+## 2.23.0
+- **Eaten asks which flavour:** when a meal uses an ingredient with more than one flavour in stock (WPI: Chocolate and
+  Vanilla), tapping Eaten asks which one you had, with the one with least left picked. Cancel keeps that. With only one
+  flavour in stock it doesn't ask.
+
 ## 2.22.0
 - **Undo after ticking:** ticking an item shows "Undo" for a few seconds, so a stray touch can be put right even with
   ticked items hidden.
