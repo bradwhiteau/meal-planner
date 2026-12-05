@@ -816,6 +816,53 @@
     t.eq('Nothing planned in 2 weeks: still tops up to 3', c.shopText('Kitty litter').split(' | ').slice(0, 2), ['Kitty litter', '1 bag']);
   });
 
+  scenario('Run out: "Include run out items" buys what the Larder has none of (2.24.0)', async (c, t) => {
+    await c.importJson(patch({
+      ingredients: [['milk', 'Milk', 'L', { packQty: 2, packUnit: 'L' }], ['soap', 'Dish soap', 'bottle'], ['oreg', 'Oregano', 'g'], ['bean', 'Baked beans', 'tin'],
+        ['honey', 'Honey', 'g'], ['egg9', 'Eggs XL', 'each']].map(([id, name, defaultUnit, o]) => mk(id, { name, defaultUnit, store: 'Supermarket', aisle: '', ...o })),
+      recipes: [mk('om', { name: 'Omelette XL', servings: 1, proteinPerServingG: 30, lactose: 'none', tags: [], method: '',
+        ingredients: [{ ingredientId: 'egg9', qty: 3, unit: 'each' }] }),
+        mk('pz', { name: 'Pizza XL', servings: 1, proteinPerServingG: 30, lactose: 'none', tags: [], method: '', ingredients: [{ ingredientId: 'oreg', qty: 5, unit: 'g' }] })],
+      weekPlans: [weekPlan('ro0', 0, { 6: { dinner: { recipeId: 'om', servings: 1, cook: null } } })],
+      pantryItems: [['milk', 0, 'L', 'Fridge'], ['soap', 0, 'bottle', 'Pantry Ground'], ['oreg', 0, 'g', 'Pantry Ground'], ['egg9', 0, 'each', 'Fridge'],
+        ['bean', 0, 'tin', 'Pantry Ground'], ['bean', 2, 'tin', 'Pantry Shelf 1'], ['honey', 50, 'g', 'Pantry Ground']]
+        .map(([ingredientId, qty, unit, location], i) => mk('rop' + i, { ingredientId, qty, unit, location })),
+    }));
+    const names = () => c.$$('.shop-row .si-name').map(x => x.innerText).sort();
+    const line = n => c.shopText(n).split(' | ').slice(0, 3);
+    await c.shop(day(0)); await c.click('[data-action="regenerate"]', 300);
+    t.eq('Off (the default): just the meal plan', names(), ['Eggs XL']);
+    await c.click('[data-run-out]', 300);
+    t.eq('On: everything run out joins at once; beans on another shelf and honey don\'t', names(), ['Dish soap', 'Eggs XL', 'Milk', 'Oregano']);
+    t.eq('Pack size: buys a pack', line('Milk'), ['Milk', '1 × 2 L', 'run out']);
+    t.eq('Counted: buys 1', line('Dish soap'), ['Dish soap', '1 bottle', 'run out']);
+    t.eq('Weighed, no pack size: what its recipe takes', line('Oregano'), ['Oregano', '5 g', 'run out']);
+    t.eq('Needed by a meal too: one line, the meal\'s amount', line('Eggs XL').slice(0, 2), ['Eggs XL', '3 each']);
+    await c.click(c.shopRow('Milk').querySelector('[data-action="tick"]'), 150);
+    t.ok('Bought: 2 L back in the Larder', (await c.all('pantryItems')).some(p => p.ingredientId === 'milk' && Number(p.qty) > 0));
+    await c.click('[data-action="regenerate"]', 300);
+    t.eq('Regenerated: milk once, still ticked', names().filter(n => n === 'Milk').length, 1);
+    // Drunk before the week's out: it's needed again, on the same list.
+    await c.importJson(patch({ pantryItems: (await c.all('pantryItems')).filter(p => p.ingredientId === 'milk').map(p => ({ ...p, qty: 0, updatedAt: new Date(Date.now() + 1000).toISOString() })) }));
+    await c.shop(day(0)); await c.click('[data-action="regenerate"]', 300); await c.click('[data-action="regenerate"]', 300);
+    t.eq('Run out again: a new line beside the ticked one', c.$$('.shop-row').filter(r => r.textContent.includes('Milk')).map(r => !!r.querySelector('.shop-item.checked')).sort(), [false, true]);
+    // Taken off the list: stays off, until a meal needs it.
+    const off = async n => { await c.click(c.shopRow(n).querySelector('[data-action="edit-item"]')); await c.click('[data-action="delete-item"]', 150); };
+    await off('Oregano'); await c.click('[data-action="regenerate"]', 300);
+    t.eq('Taken off: regenerating leaves it off', c.shopText('Oregano'), '(no line)');
+    await c.importJson(patch({ weekPlans: [weekPlan('ro1', 1, { 1: { dinner: { recipeId: 'pz', servings: 1, cook: null } } })] }));
+    await c.shop(day(7)); await c.click('[data-action="regenerate"]', 300);
+    t.eq('Next week\'s pizza needs it: back on', line('Oregano').slice(0, 2), ['Oregano', '5 g']);
+    t.ok('…and the run out soap moved along', names().includes('Dish soap'));
+    await c.shop(day(0)); await c.click('[data-action="regenerate"]', 300);
+    t.ok('This week\'s list doesn\'t repeat it', !names().includes('Dish soap'), names());
+    await c.shop(day(7)); await c.click('[data-run-out]', 300);
+    t.ok('Off again: run out items go, meals stay', !names().includes('Dish soap') && names().includes('Oregano'), names());
+    // Nothing planned at all: run out items alone still make a list.
+    await c.shop(day(14)); await c.click('[data-run-out]', 300); await c.click('[data-action="regenerate"]', 300);
+    t.ok('Works with no meals planned that week', names().includes('Dish soap'), names());
+  });
+
   scenario('One list: generate any time, it covers everything up to that week (2.6.0)', async (c, t) => {
     // Brad's Sunday: this week's list (Sunday's mornay, cat biscuits, soy top-up) and next week's list were separate,
     // so the cat biscuits were only on the first. Now the later list takes in the earlier one.

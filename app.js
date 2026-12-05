@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.23.0';
+  const APP_VERSION = '2.24.0';
   const SCHEMA_VERSION = 1;
   const $ = (sel, el = document) => el.querySelector(sel);
 
@@ -452,12 +452,40 @@
       const cur = need.get(key) || { ingredientId: ing.id, unit: k.unit, qty: 0, measured: k.measured, recipes: new Set() };
       cur.keep = k.qty; need.set(key, cur);
     }
-    return [...need.values()].map(x => {
+    const list = [...need.values()].map(x => {
       const have = larderQty(x.ingredientId, x.unit), short = Math.max(0, x.qty - have);
       const keepShort = x.keep ? Math.max(0, x.qty + x.keep - have - short - keepPending(x.ingredientId, x.unit, week)) : 0;
       return { ...x, gross: Math.ceil(x.qty - 0.001), larder: round(Math.min(have, x.qty), 3), keepShort: round(keepShort, 3), qty: short + keepShort };
     }).filter(x => x.qty > 0.001).map(x => ({ ...x, qty: Math.ceil(x.qty - 0.001) }));
+    // "Include run out items": one buy of each, unless it's already here or waiting on a later week's list.
+    for (const ing of settings.buyRunOut ? runOuts() : []) {
+      if (list.some(x => x.ingredientId === ing.id)) continue;
+      if (S.shoppingItems.some(i => i.ingredientId === ing.id && !i.checked && !i.removed && i.weekStart > week)) continue;
+      list.push({ ingredientId: ing.id, ...runOutBuy(ing), gross: 0, larder: 0, keepShort: 0, runOut: true, recipes: new Set() });
+    }
+    return list;
   }
+  // Ingredients the Larder has run out of: listed there, with none left in any location or flavour.
+  const runOuts = () => S.ingredients.filter(ing => {
+    const rows = S.pantryItems.filter(x => x.ingredientId === ing.id);
+    return rows.length > 0 && !rows.some(x => Number(x.qty) > 0);
+  });
+  // How much of a run out item to buy: a pack, else what was bought last time, else what its biggest recipe takes,
+  // else 1 (or 100 g / 100 ml).
+  function runOutBuy(ing) {
+    const base = (qty, unit) => { const n = norm(Number(qty), unit); return { qty: Math.ceil(n.qty - 0.001), unit: n.unit }; };
+    if (Number(ing.packQty) > 0 && ing.packUnit) return base(ing.packQty, ing.packUnit);
+    const last = S.shoppingItems.filter(i => i.ingredientId === ing.id && i.checked && boughtOf(i))
+      .sort((a, b) => b.weekStart.localeCompare(a.weekStart) || String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
+    if (last) { const b = boughtOf(last); return base(b.qty, b.unit); }
+    const one = norm(1, S.pantryItems.find(x => x.ingredientId === ing.id).unit);
+    if (!one.measured) return { qty: 1, unit: one.unit };
+    const uses = S.recipes.flatMap(r => r.ingredients).filter(i => i.ingredientId === ing.id).map(i => norm(Number(i.qty) || 0, i.unit))
+      .filter(n => n.unit === one.unit).map(n => Math.ceil(n.qty - 0.001));
+    return { qty: Math.max(0, ...uses) || 100, unit: one.unit };
+  }
+  // Anything for a list to buy without a meal planned?
+  const hasTopUps = () => S.ingredients.some(keepOf) || (!!settings.buyRunOut && runOuts().length > 0);
   // Adds one week's meal ingredients (meals still to cook, scaled by what each cooks) to `need`.
   function mealNeeds(week, need) {
     const plan = planFor(week), { slotCook } = weekAlloc(week);
@@ -545,22 +573,32 @@
   const sameManual = (a, b) => String(a.text || '').trim().toLowerCase() === String(b.text || '').trim().toLowerCase() && (a.unit || '') === (b.unit || '');
   function generateShopping(week) {
     const old = S.shoppingItems.filter(i => i.weekStart === week);
-    const oldGen = new Map(old.filter(i => !i.manual).map(i => [i.ingredientId + '|' + i.unit, i]));
+    // Ticked lines first, so where something was bought and then ran out again, the unticked line is the one updated.
+    const oldGen = new Map(old.filter(i => !i.manual).sort((a, b) => !!b.checked - !!a.checked).map(i => [i.ingredientId + '|' + i.unit, i]));
     // Lines taken off the list by hand (removed: true) stay off this list, also when an earlier week's moves here.
-    const offList = new Set(S.shoppingItems.filter(i => i.weekStart < week && !i.manual && i.removed && !i.checked).map(i => i.ingredientId + '|' + i.unit));
+    const offList = new Map(S.shoppingItems.filter(i => i.weekStart < week && !i.manual && i.removed && !i.checked).map(i => [i.ingredientId + '|' + i.unit, i]));
+    // …but a run out item taken off comes back if a meal or "Keep at least" needs it.
+    const isOff = (i, n) => !!(i && i.removed) && !(i.runOut && !n.runOut);
     const items = [];
     for (const n of needsFor(week, shopFrom(week))) {
-      const ing = byId('ingredients', n.ingredientId) || {}, key = n.ingredientId + '|' + n.unit, prev = oldGen.get(key);
+      const ing = byId('ingredients', n.ingredientId) || {}, key = n.ingredientId + '|' + n.unit;
+      let prev = oldGen.get(key), again = '';
       oldGen.delete(key);
-      if (prev && (prev.checked || prev.removed)) continue;   // bought, or taken off the list: leave it alone
+      if (prev && prev.checked && n.runOut) {                 // bought from this list, and run out again since: a new line
+        again = '-' + old.filter(i => i.checked && i.ingredientId === n.ingredientId && i.unit === n.unit).length;
+        prev = undefined;
+      }
+      if (prev && (prev.checked || isOff(prev, n))) continue;   // bought, or taken off the list: leave it alone
       const pk = packInfo(ing, n.qty, n.unit), was = prev && JSON.stringify(prev);
       // A new line's id comes from its week, ingredient and unit, so two shared phones make the same line.
-      const line = Object.assign(prev || { id: `gen-${week}-${n.ingredientId}-${n.unit}`.slice(0, 100), checked: false }, {
+      const line = Object.assign(prev || { id: `gen-${week}-${n.ingredientId}-${n.unit}`.slice(0, 100) + again, checked: false }, {
         weekStart: week, ingredientId: n.ingredientId, text: null, qty: n.qty, unit: n.unit,
         needGross: n.gross, larderQty: n.larder, packs: pk ? pk.packs : null, buyQty: pk ? pk.buyQty : null, buyUnit: pk ? pk.buyUnit : null,
         price: estimatePrice(ing, pk), store: ing.store || '', aisle: ing.aisle || '', isLocal: !!ing.isLocal, manual: false,
-        forRecipes: [...n.recipes, ...(n.keepShort > 0 ? [keepLabel(ing)] : [])].join(', '), keepShort: n.keepShort || 0,
-      }, !prev && offList.has(key) ? { removed: true } : {});
+        forRecipes: [...n.recipes, ...(n.keepShort > 0 ? [keepLabel(ing)] : []), ...(n.runOut ? ['run out'] : [])].join(', '), keepShort: n.keepShort || 0,
+      }, !prev && isOff(offList.get(key), n) ? { removed: true } : {});
+      if (prev) delete line.removed;
+      if (n.runOut) line.runOut = true; else delete line.runOut;
       // Unchanged lines keep their timestamp: a regenerate on one phone mustn't undo a tick made on the other.
       if (JSON.stringify(line) !== was) items.push(line);
     }
@@ -1123,7 +1161,7 @@
       if (r.pantryAdded != null && !(isObj(r.pantryAdded) && Number(r.pantryAdded.qty) > 0 && isStr(r.pantryAdded.unit))) delete r.pantryAdded;
       else if (r.pantryAdded && r.pantryAdded.location != null && !isStr(r.pantryAdded.location)) delete r.pantryAdded.location;
       if (r.flavour != null && !isStr(r.flavour)) delete r.flavour;
-      if (r.removed !== true) delete r.removed;
+      for (const k of ['removed', 'runOut']) if (r[k] !== true) delete r[k];
       cleanAisles(r);
       return true;
     },
@@ -1153,6 +1191,7 @@
       if (b.length) r.branches = Object.fromEntries(b); else delete r.branches;
       const at = isObj(r.shopAt) ? Object.entries(r.shopAt).filter(([, v]) => isStr(v)) : [];
       if (at.length) r.shopAt = Object.fromEntries(at); else delete r.shopAt;
+      if (r.buyRunOut !== true) delete r.buyRunOut;
       return true;
     },
   };
@@ -2228,6 +2267,7 @@
   }
   function shopNeed(it) {
     if (it.manual) return '';
+    if (it.runOut) return '<span class="si-need">run out</span>';
     const larder = Number(it.larderQty) > 0, gross = Number(it.needGross) > 0 ? it.needGross : it.qty;
     const ing = Number(it.keepShort) > 0 && byId('ingredients', it.ingredientId), keep = ing && keepOf(ing) ? esc(keepLabel(ing)) : '';
     if (!larder && !(it.packs > 0) && !keep) return '';
@@ -2253,7 +2293,8 @@
         ${shopStoresIn(items).length > 1 ? `<button class="btn small" data-action="shop-fold-all">${shopStoresIn(items).some(st => !shopClosed().includes(st)) ? 'Collapse' : 'Expand'} all stores</button>` : ''}</div></div>`;
     }
     html += `<div class="row edit-only"><button class="btn" data-action="regenerate">${items.length ? 'Regenerate' : 'Generate from plan'}</button>
-      <button class="btn" data-action="add-item">+ Add item</button></div>`;
+      <button class="btn" data-action="add-item">+ Add item</button></div>
+      <label class="toggle edit-only"><input type="checkbox" data-run-out ${settings.buyRunOut ? 'checked' : ''}> Include run out items</label>`;
     if (!items.length) return html + `<div class="card empty"><p>No list for this week yet.</p><p class="muted">Plan the week, then tap Generate.</p></div>`;
 
     html += '<div class="grid stores">';
@@ -2704,7 +2745,7 @@
       }
       const gross = Number(d.needGross) > 0 ? d.needGross : d.qty;
       return `<h2>${esc(ing.name)} ${editIcon('edit-ingredient', ing.id)}</h2>
-        <p class="muted">Need ${esc(fmtQty(gross, d.unit))}${Number(d.larderQty) > 0 ? ` · ${esc(fmtQty(d.larderQty, d.unit))} already in the larder` : ''}${d.forRecipes ? ` · for ${esc(d.forRecipes)}` : ''}</p>
+        <p class="muted">${d.runOut ? 'Run out' : `Need ${esc(fmtQty(gross, d.unit))}`}${Number(d.larderQty) > 0 ? ` · ${esc(fmtQty(d.larderQty, d.unit))} already in the larder` : ''}${d.forRecipes && !d.runOut ? ` · for ${esc(d.forRecipes)}` : ''}</p>
         <div class="row">${field('Pack size', `<input type="number" inputmode="decimal" data-m="draft.packQty" data-type="num" value="${esc(d.packQty == null ? '' : d.packQty)}" placeholder="e.g. 1">`)}
           ${field('Pack unit', `<input type="text" data-m="draft.packUnit" value="${esc(d.packUnit || '')}" placeholder="kg">`)}</div>
         <div class="row">${field('Bought', `<input type="number" inputmode="decimal" data-m="draft.boughtQty" data-type="num" value="${esc(d.boughtQty == null ? '' : d.boughtQty)}">`)}
@@ -3096,7 +3137,7 @@
       put('weekPlans', t); closeModal(); toast(`Saved template "${name}"`);
     },
     generate() {
-      if (!plannedIn(ui.week) && !S.ingredients.some(keepOf)) return toast('Plan the week first');
+      if (!plannedIn(ui.week) && !hasTopUps()) return toast('Plan the week first');
       const n = generateShopping(ui.week);
       ui.shopWeek = ui.week; ui.view = 'shop'; render(); window.scrollTo(0, 0);
       toast(`${n} items on the list`);
@@ -3105,7 +3146,7 @@
     // Shop
     'shop-week'(el) { ui.shopWeek = addDays(ui.shopWeek, Number(el.dataset.d)); render(); },
     regenerate() {
-      if (!plannedIn(ui.shopWeek) && !S.ingredients.some(keepOf)) return toast('Nothing planned that week');
+      if (!plannedIn(ui.shopWeek) && !hasTopUps()) return toast('Nothing planned that week');
       const n = generateShopping(ui.shopWeek); render(); toast(`${n} items, ticks kept`);
     },
     'hide-ticked'() { ui.hideTicked = !ui.hideTicked; render(); },
@@ -3655,6 +3696,15 @@
       switchFlavour(rec, el.dataset.ing, el.value);
       if (rec === l) put('mealLogs', l); else put('weekPlans', locateDay(l.date).plan);
       render(); toast(`Took ${el.value || 'it'} instead`);
+      return;
+    }
+    if (el.dataset.runOut != null) {
+      if (isViewer()) { render(); return; }
+      if (el.checked) settings.buyRunOut = true; else delete settings.buyRunOut;
+      saveSettings();
+      // A list already made for this week or later is updated straight away.
+      if (ui.shopWeek >= mondayOf(ui.today) && listFor(ui.shopWeek).length) toast(`${generateShopping(ui.shopWeek)} items, ticks kept`);
+      render();
       return;
     }
     if (el.dataset.shopAt) {

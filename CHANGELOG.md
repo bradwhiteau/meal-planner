@@ -2,6 +2,10 @@
 
 Earlier versions are described in the git log (each release commit starts with its version).
 
+## 2.24.0
+- **Include run out items:** a tick box on the Shop tab. With it on, the list also buys everything the Larder has run out
+  of, with no "Keep at least" needed: one pack, or what was bought last time. Off by default; shared phones share the choice.
+
 ## 2.23.0
 - **Eaten asks which flavour:** when a meal uses an ingredient with more than one flavour in stock (WPI: Chocolate and
   Vanilla), tapping Eaten asks which one you had, with the one with least left picked. Cancel keeps that. With only one
