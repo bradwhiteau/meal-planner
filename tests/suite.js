@@ -1272,6 +1272,98 @@
     t.eq('…and takes Vanilla', stock, ['Chocolate:0', 'Vanilla:960']);
   });
 
+  scenario('Ingredient meals: eat an ingredient as it is, protein from ingredients (2.25.0)', async (c, t) => {
+    await c.importJson(patch({
+      ingredients: [mk('yog', { name: 'Greek yoghurt', defaultUnit: 'g', store: 'Coles', aisle: '3', location: 'Fridge', proteinPer100g: 10 }),
+        mk('ban', { name: 'Banana', defaultUnit: 'each', store: 'Coles', aisle: '1', location: 'Fruit bowl' }),
+        mk('oat', { name: 'Rolled oats', defaultUnit: 'g', store: 'Coles', aisle: '5', location: 'Pantry', proteinPer100g: 12 }),
+        mk('hon', { name: 'Honey', defaultUnit: 'g', store: 'Coles', aisle: '5', location: 'Pantry' }),
+        mk('bad', { name: 'Bad protein', defaultUnit: 'g', store: 'Coles', proteinPer100g: 'lots' })],
+      recipes: [mk('bowl', { name: 'Yoghurt bowl', servings: 2, proteinPerServingG: null, lactose: 'low', tags: [], method: '',
+          ingredients: [{ ingredientId: 'yog', qty: 300, unit: 'g' }, { ingredientId: 'oat', qty: 100, unit: 'g' }, { ingredientId: 'hon', qty: 20, unit: 'g' }] }),
+        mk('own', { name: 'Own figure', servings: 1, proteinPerServingG: 50, lactose: 'none', tags: [], method: '',
+          ingredients: [{ ingredientId: 'yog', qty: 100, unit: 'g' }] })],
+      pantryItems: [mk('py', { ingredientId: 'yog', qty: 1000, unit: 'g', location: 'Fridge' }),
+        mk('pb', { ingredientId: 'ban', qty: 1, unit: 'each', location: 'Fruit bowl' })],
+      weekPlans: [weekPlan('w0', 0, { 0: { snack: [{ id: 'ys', ingredientId: 'yog', qty: 170, unit: 'g' }] }, 1: { breakfast: [{ id: 'bw', recipeId: 'bowl', servings: 1, cook: null }] } })],
+    }));
+    const ing = async id => (await c.all('ingredients')).find(i => i.id === id);
+    t.ok('A protein figure that isn\'t a number is dropped from a file', !('proteinPer100g' in await ing('bad')));
+
+    // Recipes: no figure of its own adds up its ingredients (yoghurt 30 + oats 12 = 42 g over 2 serves); its own wins.
+    await c.go(day(1));
+    t.has('A recipe without its own protein adds up its ingredients', c.card('breakfast').innerText, '21 g');
+    await c.tab('recipes');
+    await c.click('[data-action="show-recipe"][data-id="bowl"]', 60);
+    await c.click('#modal [data-action="edit-recipe"]', 60);
+    t.eq('The recipe sheet shows what the ingredients add up to', c.$('#modal .protein-calc').innerText, 'From the ingredients: 21 g (not counting Honey). Blank uses that.');
+    await c.set('#modal [data-m="draft.servings"]', '1');
+    t.has('…and follows the typing', c.$('#modal .protein-calc').innerText, '42 g');
+    await c.click('[data-action="close-modal"]', 40);
+    await c.go(day(1));
+
+    // Plan an ingredient on its own: the meal sheet's Ingredient choice, searchable.
+    await c.week(day(0));
+    await c.click('.slot-row.multi .add-to[data-day="0"][data-slot="snack"]', 60);
+    await c.click('#modal [data-action="modal-pick"][data-value="ingredient"]', 60);
+    await c.set('#ing-q', 'ban');
+    t.eq('Searching finds the ingredient', c.$$('#ing-list .pick-row').map(b => b.innerText.trim()), ['Banana']);
+    await c.set('#ing-q', 'coles yog');
+    t.eq('…by any words (store and name)', c.$$('#ing-list .pick-row').map(b => b.querySelector('.grow').innerText), ['Greek yoghurt']);
+    await c.set('#ing-q', 'ban');
+    await c.click('#ing-list [data-action="pick-ing"][data-id="ban"]', 60);
+    t.eq('Picked: the unit starts as the ingredient\'s own', c.$('#modal [data-m="unit"]').value, 'each');
+    t.has('No protein yet: asks once, per banana', c.modalText(), 'Protein each (g)');
+    await c.set('#modal [data-m="qty"]', '2');
+    await c.set('#modal [data-m="ingP"]', '1.3');
+    await c.click('[data-action="save-slot"]', 120);
+    const plan = (await c.all('weekPlans')).find(p => p.id === 'w0');
+    t.eq('Saved in the plan as an ingredient item', plan.days[0].slots.snack.map(x => [x.ingredientId, x.qty, x.unit]), [['yog', 170, 'g'], ['ban', 2, 'each']]);
+    t.eq('…and the banana\'s protein is saved to it', (await ing('ban')).proteinEach, 1.3);
+    t.has('The week shows it with the amount', c.$$('.slot-row')[3].innerText, 'Banana');
+
+    // Shopping: what's planned on its own is bought, less what's in the larder.
+    await c.click('[data-action="generate"]', 300);
+    t.has('Yoghurt for the bowl and the snack, less the larder… none needed', c.shopRow('Greek yoghurt') ? 'listed' : 'not listed', 'not listed');
+    await c.shop(day(0));
+    t.has('2 bananas planned, 1 in the larder: buys 1', c.shopText('Banana'), '1');
+    t.eq('…for eating as is', (await c.all('shoppingItems')).filter(i => i.ingredientId === 'ban').map(i => i.forRecipes), ['eating as is']);
+
+    // Today: Eaten takes it out of the larder, with its protein.
+    await c.go(day(0));
+    t.has('Today shows the yoghurt with its protein', c.card('snack').innerText, '17 g');
+    await c.click(c.card('snack').querySelector('[data-action="eat"][data-item="ys"]'), 150);
+    let logs = await c.all('mealLogs');
+    const yl = logs.find(l => l.item === 'ys');
+    t.eq('Eaten logs the ingredient and its protein', yl && [yl.ingredientId, yl.qty, yl.unit, yl.proteinG, yl.planned], ['yog', 170, 'g', 17, true]);
+    t.eq('…and takes it from the larder', (await c.larder()).filter(x => x.startsWith('yog')), ['yog:830g@Fridge']);
+    t.has('The eaten line reads as the amount', c.card('snack').innerText, 'Greek yoghurt 170 g');
+    await c.click(c.card('snack').querySelector(`[data-action="undo-log"][data-id="${yl.id}"]`), 150);
+    t.eq('Undo puts it back', (await c.larder()).filter(x => x.startsWith('yog')), ['yog:1000g@Fridge']);
+
+    // + Add food: Ingredient, any amount.
+    await c.click('[data-action="add-to"][data-slot="snack"]', 60);
+    await c.click('#modal [data-action="modal-pick"][data-value="ingredient"]', 60);
+    await c.click('#ing-list [data-action="pick-ing"][data-id="yog"]', 60);
+    t.ok('Protein already set: not asked', !c.$('#modal [data-m="ingP"]'));
+    await c.set('#modal [data-m="qty"]', '0.2');
+    await c.set('#modal [data-m="unit"]', 'kg');
+    await c.click('[data-action="save-log"]', 150);
+    logs = await c.all('mealLogs');
+    const extra = logs.find(l => l.extra && l.ingredientId === 'yog');
+    t.eq('Logged as extra food, 200 g = 20 g protein', extra && [extra.qty, extra.unit, extra.proteinG], [0.2, 'kg', 20]);
+    t.eq('…out of the larder', (await c.larder()).filter(x => x.startsWith('yog')), ['yog:800g@Fridge']);
+
+    // The ingredient sheet: protein per 100 g, or per one for counted things.
+    await c.tab('pantry');
+    await c.click(c.loc('Fridge').querySelector('[data-action="edit-pantry"][data-id="py"]'), 60);
+    await c.click('#modal [data-action="edit-ingredient"]', 60);
+    t.eq('The ingredient sheet has its protein per 100 g', [c.modalText().includes('Protein per 100 g (g)'), c.$('#modal [data-m="draft.proteinIn"]').value], [true, '10']);
+    await c.set('#modal [data-m="draft.proteinIn"]', '9');
+    await c.click('#modal [data-action="save-ingredient"]', 80);
+    t.eq('…and saves it', (await ing('yog')).proteinPer100g, 9);
+  });
+
   scenario('Use by: dates on larder stock, amber when close, red past use-by (2.19.0)', async (c, t) => {
     const off = n => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return ymd(d); };
     await c.importJson(patch({

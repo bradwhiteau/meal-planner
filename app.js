@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.24.0';
+  const APP_VERSION = '2.25.0';
   const SCHEMA_VERSION = 1;
   const $ = (sel, el = document) => el.querySelector(sel);
 
@@ -217,7 +217,7 @@
     if (plan) plan.days.forEach((d, i) => SLOTS.forEach(k => itemsOf(d, k).forEach(x => out.push({ d, i, k, x }))));
     return out;
   }
-  const sameItem = (a, b) => (a.recipeId ? a.recipeId === b.recipeId : a.text != null ? a.text === b.text
+  const sameItem = (a, b) => (a.ingredientId ? a.ingredientId === b.ingredientId : a.recipeId ? a.recipeId === b.recipeId : a.text != null ? a.text === b.text
     : !!(a.leftoverOf && b.leftoverOf && a.leftoverOf.day === b.leftoverOf.day && a.leftoverOf.slot === b.leftoverOf.slot));
   // Makes every meal a list of items with ids; returns true if anything changed. An item arriving without an id (a
   // patch rewriting the week) keeps the id of the matching item already in that meal, so ticks stay attached.
@@ -311,6 +311,39 @@
     return note ? 'this meal · ' + note.split(' · ').slice(1).join(' · ') : '';
   }
 
+  // ---------- protein from ingredients ----------
+  // An ingredient's protein: proteinPer100g (g per 100 g, or per 100 ml) for weighed or measured things, proteinEach
+  // (g per one) for counted ones (eggs, tins), going by its recipe unit.
+  const counted = ing => !norm(1, ing && ing.defaultUnit).measured;
+  const proteinField = ing => (counted(ing) ? 'proteinEach' : 'proteinPer100g');
+  const proteinLabel = ing => (counted(ing) ? (u => (u === 'each' ? 'Protein each (g)' : `Protein per ${u} (g)`))(norm(1, ing && ing.defaultUnit).unit) : `Protein per 100 ${norm(1, ing && ing.defaultUnit).unit} (g)`);
+  const proteinSet = ing => !!ing && hasNum(ing[proteinField(ing)]);
+  function ingProtein(ing, qty, unit) {
+    if (!ing) return null;
+    const n = norm(Number(qty) || 0, unit || ing.defaultUnit);
+    if (n.measured) return hasNum(ing.proteinPer100g) ? n.qty / 100 * Number(ing.proteinPer100g) : null;
+    return hasNum(ing.proteinEach) && n.unit === norm(1, ing.defaultUnit).unit ? n.qty * Number(ing.proteinEach) : null;
+  }
+  // Saves a protein figure typed on a meal sheet to the ingredient (blank leaves it alone).
+  function saveIngProtein(ing, v) {
+    if (!ing || !hasNum(v) || Number(v) < 0) return;
+    ing[proteinField(ing)] = Number(v); put('ingredients', ing);
+  }
+  // A recipe's protein per serving from its ingredients: { g, missing: names without protein }. g is null when none has any.
+  function recipeCalc(ingredients, servings) {
+    let g = 0, any = false;
+    const missing = [];
+    for (const x of ingredients) {
+      const ing = byId('ingredients', x.ingredientId), p = ingProtein(ing, x.qty, x.unit);
+      if (p == null) { if (ing) missing.push(ing.name); } else { g += p; any = true; }
+    }
+    return { g: any ? round(g / (Number(servings) || 1)) : null, missing };
+  }
+  // Protein per serving: the recipe's own figure when set, else added up from its ingredients.
+  const proteinPer = r => (!r ? null : r.proteinPerServingG != null ? r.proteinPerServingG : recipeCalc(r.ingredients || [], r.servings).g);
+  // "40 g", "2 L", "× 2" (counted in each).
+  const amtText = (qty, unit) => (!unit || unit === 'each' ? `× ${round(Number(qty) || 0, 2)}` : fmtQty(Number(qty) || 0, unit));
+
   // What a planned item means for display, logging and protein.
   function resolveItem(plan, dayIdx, key, s) {
     if (!s) return null;
@@ -320,9 +353,15 @@
       const n = s.servings || 1;
       return {
         kind: 'leftover', recipe: r, servings: n, label: r ? r.name : (src && src.text) || 'Leftovers',
-        protein: r && r.proteinPerServingG != null ? r.proteinPerServingG * n : null,
+        protein: r && proteinPer(r) != null ? proteinPer(r) * n : null,
         sub: `from the larder${s.freezer ? ' · freezer' : ''}`, freezer: !!s.freezer, src: s.leftoverOf,
       };
+    }
+    if (s.ingredientId) {
+      const ing = byId('ingredients', s.ingredientId);
+      if (!ing) return { kind: 'text', label: '(deleted ingredient)', servings: 1, protein: null, sub: '' };
+      const qty = Number(s.qty) || 0, unit = s.unit || ing.defaultUnit || '';
+      return { kind: 'ingredient', ing, qty, unit, servings: 1, label: ing.name, sub: amtText(qty, unit), protein: ingProtein(ing, qty, unit) };
     }
     if (s.recipeId) {
       const r = byId('recipes', s.recipeId), n = s.servings || 1;
@@ -332,7 +371,7 @@
       // A typed cook amount, or a batch recipe cooking past the plan, cooks in full whenever anything is uncovered.
       return { kind: 'recipe', recipe: r, servings: n, label: r.name, sub: n !== 1 ? `${n} servings` : '', cook,
         cookFixed: fixed || cook > planned, leftovers,
-        protein: r.proteinPerServingG != null ? r.proteinPerServingG * n : null };
+        protein: proteinPer(r) != null ? proteinPer(r) * n : null };
     }
     return { kind: 'text', label: s.text || '', servings: 1, protein: s.proteinG != null ? s.proteinG : null, sub: '' };
   }
@@ -358,6 +397,13 @@
     }
     put('mealLogs', log);
     return log;
+  }
+  // Eating an ingredient as it is (a banana, a tub of yoghurt): it comes out of the larder, and the flavour question
+  // follows if there's a choice.
+  function logIngredient(fields, ing, qty, unit) {
+    const used = pantryTake(ing.id, qty, unit), p = ingProtein(ing, qty, unit);
+    const log = addLog({ ...fields, ingredientId: ing.id, qty, unit, servings: 1, proteinG: p == null ? null : round(p), ...(used.length ? { pantryUsed: used } : {}) });
+    if (!askFlavours({ log: log.id })) render();
   }
 
   // ---------- shopping list ----------
@@ -488,8 +534,17 @@
   const hasTopUps = () => S.ingredients.some(keepOf) || (!!settings.buyRunOut && runOuts().length > 0);
   // Adds one week's meal ingredients (meals still to cook, scaled by what each cooks) to `need`.
   function mealNeeds(week, need) {
-    const plan = planFor(week), { slotCook } = weekAlloc(week);
+    const plan = planFor(week), { slotCook } = weekAlloc(week), done = loggedItems();
     for (const { d: day, k, x: s } of planItems(plan)) {
+      // An ingredient eaten as it is: the amount planned, until it's eaten.
+      if (s.ingredientId) {
+        const ing = byId('ingredients', s.ingredientId);
+        if (!ing || !(Number(s.qty) > 0) || !day.date || done.has(itemKey(day.date, k, s.id))) continue;
+        const n = norm(Number(s.qty), s.unit || ing.defaultUnit), key = ing.id + '|' + n.unit;
+        const cur = need.get(key) || { ingredientId: ing.id, unit: n.unit, qty: 0, measured: n.measured, recipes: new Set() };
+        cur.qty += n.qty; cur.recipes.add('eating as is'); need.set(key, cur);
+        continue;
+      }
       if (!s.recipeId) continue;
       const amt = slotCook[itemKey(day.date, k, s.id)];
       if (!(amt > 0)) continue;     // already cooked, eaten, or covered by portions in the Larder
@@ -887,7 +942,7 @@
     put('weekPlans', plan);
     if (eatNow > 0) {
       addLog({ date, slot: k, item: id, recipeId: recipe.id, servings: eatNow, planned: true, cookedSlot: true,
-        proteinG: recipe.proteinPerServingG != null ? round(recipe.proteinPerServingG * eatNow) : null });
+        proteinG: proteinPer(recipe) != null ? round(proteinPer(recipe) * eatNow) : null });
     }
   }
   function undoCook(date, k, id) {
@@ -948,6 +1003,11 @@
       }
       else if (r.kind === 'leftover' && r.freezer && !(r.recipe && r.recipe.eatFrozen))
         out.push({ key: `freezer-${k}-${x.id}`, text: `Move tomorrow's ${k} (${r.label}) from the freezer to the fridge` });
+      else if (r.kind === 'ingredient' && !done.has(key)) {
+        const n = norm(r.qty, r.unit), nk = r.ing.id + '|' + n.unit;
+        const cur = cookNeed.get(nk) || { ingredientId: r.ing.id, unit: n.unit, measured: n.measured, qty: 0 };
+        cur.qty += n.qty; cookNeed.set(nk, cur);
+      }
       else if (r.kind === 'recipe' && !done.has(key)) {
         // A cook tomorrow: its "Night before" note, and the ingredients it takes (for the thaw check below).
         const note = (r.recipe.nightBefore || '').trim();
@@ -1057,7 +1117,7 @@
     const r = l.recipeId && byId('recipes', l.recipeId), { plan, i } = locateDay(l.date);
     return {
       date: l.date, day: dowOf(l.date), slot: l.slot || '', training: plan.days[i] ? plan.days[i].training : '', planned: !!l.planned, extra: !!l.extra,
-      recipe: r ? r.name : '', text: l.text || '', servings: l.servings, protein_g: l.proteinG == null ? '' : l.proteinG,
+      recipe: r ? r.name : '', text: l.text || (l.ingredientId ? logLabel(l) : ''), servings: l.servings, protein_g: l.proteinG == null ? '' : l.proteinG,
       lactose: r ? r.lactose : '', logged_at: localStamp(l.createdAt),
     };
   }
@@ -1079,7 +1139,7 @@
       app: 'meal-planner', schemaVersion: SCHEMA_VERSION, appVersion: APP_VERSION, exportedAt: nowIso(),
       description: 'Meal Planner data, one array per store. mealLogs: what was eaten (date, slot, planned vs off-plan, proteinG). ' +
         'weekPlans: Monday-start weeks (templateName set = template); day.training uses Lift Log session types (lift/walk/hiit/rest) so it joins Lift Log by date. ' +
-        'Each meal (day.slots.breakfast etc.) is a list of items, each with an id and one of {recipeId, servings, cook}, {leftoverOf:{day 0=Mon, slot, item}} or {text}; ' +
+        'Each meal (day.slots.breakfast etc.) is a list of items, each with an id and one of {recipeId, servings, cook}, {ingredientId, qty, unit} (eaten as it is), {leftoverOf:{day 0=Mon, slot, item}} or {text}; ' +
         'planned mealLogs name the item they ticked (item). shoppingItems: per week, price in AUD for the line. Quantities are metric. ' +
         'pantryItems is the Larder: ingredient stock (ingredientId, qty, unit, location) and cooked portions (recipeId, qty = portions, location, cookedOn). To change data, write a patch file to the inbox; see DATA.md in the meal-planner repo.',
       stores: Object.fromEntries(STORES.map(s => [s, S[s]])),
@@ -1127,6 +1187,7 @@
       cleanAisles(r);
       if (r.flavours != null) { r.flavours = Array.isArray(r.flavours) ? r.flavours.filter(x => isStr(x) && x.trim()) : []; if (!r.flavours.length) delete r.flavours; }
       if (r.lastFlavour != null && !isStr(r.lastFlavour)) delete r.lastFlavour;
+      for (const k of ['proteinPer100g', 'proteinEach']) if (r[k] != null && !(hasNum(r[k]) && Number(r[k]) >= 0)) delete r[k];
       if (r.unitPrice != null && !(isObj(r.unitPrice) && isStr(r.unitPrice.unit) && r.unitPrice.unit.trim() && Number(r.unitPrice.per) >= 0)) delete r.unitPrice;
       return true;
     },
@@ -1175,6 +1236,7 @@
     },
     mealLogs: r => {
       if (!isStr(r.date) || !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) return false;
+      if (r.ingredientId != null && !isStr(r.ingredientId)) { delete r.ingredientId; delete r.qty; delete r.unit; }
       if (r.pantryUsed != null) {
         r.pantryUsed = Array.isArray(r.pantryUsed) ? r.pantryUsed.filter(u => isObj(u) && isStr(u.ingredientId) && Number(u.qty) > 0 && isStr(u.unit)) : [];
         if (!r.pantryUsed.length) delete r.pantryUsed;
@@ -1989,7 +2051,7 @@
     const q = (m.q || '').trim().toLowerCase(), words = q.split(/\s+/).filter(Boolean);
     const row = r => `<button type="button" class="pick-row" data-action="pick-recipe" data-id="${r.id}">
       <span class="grow">${esc(r.name)}${r.lactose === 'contains' ? ' ⚠' : ''}</span>
-      <span class="muted">${r.proteinPerServingG != null ? gram(r.proteinPerServingG) : ''}</span></button>`;
+      <span class="muted">${proteinPer(r) != null ? gram(proteinPer(r)) : ''}</span></button>`;
     if (words.length) {
       const hits = sortByName(S.recipes).filter(r => {
         const hay = `${r.name} ${(r.tags || []).join(' ')}`.toLowerCase();
@@ -2008,6 +2070,47 @@
       : `<input type="search" id="pick-q" placeholder="Search, e.g. shake, eggs, Costco" value="${esc(m.q || '')}">
         <div id="pick-list" class="pick-list">${pickRows(m)}</div>`;
     return `<div class="field"><span>Recipe</span>${inner}</div>`;
+  }
+  // The recipe sheet's protein worked out from the ingredients typed so far.
+  function draftCalc(d) {
+    const ings = (d.ingredients || []).map(x => { const ing = x.name && ingByName(x.name); return ing ? { ingredientId: ing.id, qty: x.qty, unit: x.unit || ing.defaultUnit } : null; }).filter(Boolean);
+    return recipeCalc(ings, d.servings);
+  }
+  function draftCalcText(d) {
+    const c = draftCalc(d);
+    if (c.g == null) return 'Blank adds it up from the ingredients, once they have protein set.';
+    return `From the ingredients: ${c.g} g${c.missing.length ? ` (not counting ${c.missing.join(', ')})` : ''}. Blank uses that.`;
+  }
+  // Ingredient picker (eating something as it is): search by any words of the name, store or flavours; the ones
+  // eaten lately on top.
+  const ingProteinShort = i => (hasNum(i.proteinEach) && counted(i) ? `${round(Number(i.proteinEach))} g each`
+    : hasNum(i.proteinPer100g) && !counted(i) ? `${round(Number(i.proteinPer100g))} g/100 ${norm(1, i.defaultUnit).unit}` : '');
+  function ingRows(m) {
+    const words = String(m.iq || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const row = i => `<button type="button" class="pick-row" data-action="pick-ing" data-id="${i.id}">
+      <span class="grow">${esc(i.name)}</span><span class="muted">${esc(ingProteinShort(i))}</span></button>`;
+    if (words.length) {
+      const hits = sortByName(S.ingredients).filter(i => words.every(w => `${i.name} ${i.store || ''} ${flavoursOf(i).join(' ')}`.toLowerCase().includes(w)));
+      return hits.length ? hits.map(row).join('') : `<p class="muted">Nothing matches "${esc(m.iq)}".</p>`;
+    }
+    const since = addDays(ui.today, -42), seen = new Map();
+    S.mealLogs.filter(l => l.ingredientId && l.date >= since).forEach(l => seen.set(l.ingredientId, (seen.get(l.ingredientId) || 0) + 1));
+    const usual = [...seen].sort((a, b) => b[1] - a[1]).map(([id]) => byId('ingredients', id)).filter(Boolean).slice(0, 6);
+    return (usual.length ? `<div class="pick-head">Usual</div>${usual.map(row).join('')}<div class="pick-head">All</div>` : '')
+      + sortByName(S.ingredients).map(row).join('');
+  }
+  // The ingredient, then how much (and its protein, once, if it isn't set yet).
+  function ingredientFields(m) {
+    const ing = m.ingredientId && byId('ingredients', m.ingredientId);
+    if (!ing) {
+      return `<div class="field"><span>Ingredient</span><input type="search" id="ing-q" placeholder="Search, e.g. banana, yoghurt" value="${esc(m.iq || '')}">
+        <div id="ing-list" class="pick-list">${ingRows(m)}</div></div>`;
+    }
+    return `<div class="field"><span>Ingredient</span><div class="picked"><span class="grow">${esc(ing.name)}</span><button type="button" class="btn small" data-action="pick-ing" data-id="">Change</button></div></div>
+      <div class="row">${field('Amount', `<input type="number" inputmode="decimal" min="0" step="any" data-m="qty" data-type="num" value="${esc(m.qty == null ? '' : m.qty)}">`)}
+        ${field('Unit', unitSelect('unit', ing, m.unit))}</div>
+      ${proteinSet(ing) ? '' : `${field(proteinLabel(ing), `<input type="number" inputmode="decimal" min="0" step="any" data-m="ingP" data-type="num" value="${esc(m.ingP == null ? '' : m.ingP)}">`)}
+        ${hint('Saved to the ingredient for next time.')}`}`;
   }
   // Units that work for an ingredient: the ones its recipes, pack and usual unit use (with g/kg or ml/L both offered
   // for weighed or measured things). A new item gets a standard list. A unit already set that doesn't match is kept,
@@ -2047,7 +2150,8 @@
     if (next && next.classList.contains('suggest')) next.remove();
     const q = input.value.trim().toLowerCase(), list = SUGGEST[input.dataset.suggest];
     if ((!q && input.dataset.suggest !== 'flavour') || !list) return;
-    const hits = list().filter(n => n.toLowerCase().includes(q) && n.toLowerCase() !== q)
+    const words = q.split(/\s+/).filter(Boolean);
+    const hits = list().filter(n => words.every(w => n.toLowerCase().includes(w)) && n.toLowerCase() !== q)
       .sort((a, b) => b.toLowerCase().startsWith(q) - a.toLowerCase().startsWith(q)).slice(0, 6);
     if (hits.length) input.insertAdjacentHTML('afterend', `<div class="suggest">${hits.map(n => `<button type="button" data-action="suggest-pick" data-v="${esc(n)}">${esc(n)}</button>`).join('')}</div>`);
   }
@@ -2192,6 +2296,7 @@
     return sl && sl.cooked && sl.cooked.pantryUsed ? sl.cooked : null;
   }
   function logLabel(l) {
+    if (l.ingredientId) { const ing = byId('ingredients', l.ingredientId); return `${ing ? ing.name : 'Ingredient'} ${amtText(l.qty, l.unit)}`; }
     const r = l.recipeId && byId('recipes', l.recipeId);
     const name = r ? r.name : l.text || 'Food';
     return l.servings && l.servings !== 1 ? `${name} ×${l.servings}` : name;
@@ -2437,7 +2542,7 @@
     if (!list.length) return `<p class="muted center">No recipes match.</p>`;
     return list.map(r => `<button class="list-row" data-action="show-recipe" data-id="${r.id}"><span class="grow">
       <span class="name">${esc(r.name)}</span> ${lactoseBadge(r)}
-      <div class="sub">${r.proteinPerServingG != null ? `${r.proteinPerServingG} g protein` : 'protein not set'} · serves ${r.servings}${r.tags.length ? ' · ' + esc(r.tags.join(', ')) : ''}</div>
+      <div class="sub">${proteinPer(r) != null ? `${proteinPer(r)} g protein` : 'protein not set'} · serves ${r.servings}${r.tags.length ? ' · ' + esc(r.tags.join(', ')) : ''}</div>
     </span><span class="muted">›</span></button>`).join('');
   }
   function renderRecipes() {
@@ -2597,10 +2702,12 @@
       let body = '';
       if (m.mode === 'recipe') {
         body = recipePicker(m)
-          + (r ? `<p>${lactoseBadge(r)} <span class="muted">${r.proteinPerServingG != null ? r.proteinPerServingG + ' g protein per serving' : 'Protein not set yet'} · recipe makes ${r.servings}</span></p>` : '')
+          + (r ? `<p>${lactoseBadge(r)} <span class="muted">${proteinPer(r) != null ? proteinPer(r) + ' g protein per serving' : 'Protein not set yet'} · recipe makes ${r.servings}</span></p>` : '')
           + `<div class="row">${field('Servings eaten', `<input type="number" inputmode="decimal" step="0.5" min="0.5" data-m="servings" data-type="num" value="${esc(m.servings)}">`)}
             ${field('Servings to cook', `<input type="number" inputmode="decimal" step="1" min="1" data-m="cook" data-type="num" value="${esc(m.cook == null ? '' : m.cook)}" placeholder="${r ? autoCook(m, r) : ''}">`)}</div>
             ${hint('Blank cooks what the plan needs (this meal, its leftovers, the next few days). A number cooks exactly that.')}`;
+      } else if (m.mode === 'ingredient') {
+        body = ingredientFields(m);
       } else if (m.mode === 'leftover') {
         body = sources.length ? field('Leftovers from', `<select data-m="src" data-rerender><option value="">Choose…</option>${sources.map(s => `<option value="${s.v}" ${s.v === m.src ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}</select>`)
           + field('Servings eaten', `<input type="number" inputmode="decimal" step="0.5" min="0.5" data-m="servings" data-type="num" value="${esc(m.servings)}">`)
@@ -2613,7 +2720,7 @@
       const adding = !m.item && itemsOf(day, m.slot).length > 0;
       return `<h2>${adding ? 'Add to ' : ''}${WEEKDAY[m.day]} ${SLOT_LABEL[m.slot].toLowerCase()} <span class="muted">${fmtDate(day.date)}</span></h2>
         ${adding ? hint(`Already planned: ${itemsOf(day, m.slot).map(x => esc(resolveItem(plan, m.day, m.slot, x).label)).join(', ')}`) : ''}
-        <div class="seg" style="margin-top:12px">${[['recipe', 'Recipe'], ['leftover', 'Leftovers'], ['text', 'Free text']].map(([k, l]) =>
+        <div class="seg" style="margin-top:12px">${[['recipe', 'Recipe'], ['ingredient', 'Ingredient'], ['leftover', 'Leftovers'], ['text', 'Free text']].map(([k, l]) =>
           `<button class="${m.mode === k ? 'on' : ''}" data-action="modal-pick" data-key="mode" data-value="${k}">${l}</button>`).join('')}</div>
         ${body}
         ${sheetFoot('save-slot', 'Save', { del: m.item ? delLink('clear-slot', 'Remove from plan') : '' })}`;
@@ -2668,17 +2775,17 @@
     },
     log(m) {
       const r = m.mode === 'recipe' && m.recipeId && byId('recipes', m.recipeId);
-      const needsProtein = m.mode === 'text' || (r && r.proteinPerServingG == null);
+      const needsProtein = m.mode === 'text' || (r && proteinPer(r) == null);
       return `<h2>${m.extra ? 'Add food' : `Swap ${SLOT_LABEL[m.slot].toLowerCase()}`}</h2>
         ${m.extra ? field('Meal', `<div class="seg">${SLOTS.map(k => `<button class="${m.slot === k ? 'on' : ''}" data-action="modal-pick" data-key="slot" data-value="${k}">${SLOT_LABEL[k]}</button>`).join('')}</div>`) : ''}
-        <div class="seg" style="margin-top:12px">${[['recipe', 'Recipe'], ['text', 'Something else']].map(([k, l]) =>
+        <div class="seg" style="margin-top:12px">${[['recipe', 'Recipe'], ['ingredient', 'Ingredient'], ['text', 'Something else']].map(([k, l]) =>
           `<button class="${m.mode === k ? 'on' : ''}" data-action="modal-pick" data-key="mode" data-value="${k}">${l}</button>`).join('')}</div>
-        ${m.mode === 'recipe' ? recipePicker(m)
+        ${m.mode === 'recipe' ? recipePicker(m) : m.mode === 'ingredient' ? ingredientFields(m)
           : field('What', `<input type="text" data-m="text" value="${esc(m.text)}" placeholder="e.g. Sushi from the food court">`)}
         ${r ? `<p>${lactoseBadge(r)}</p>` : ''}
-        <div class="row">${field('Servings', `<input type="number" inputmode="decimal" step="0.5" min="0.5" data-m="servings" data-type="num" value="${esc(m.servings)}">`)}
+        ${m.mode === 'ingredient' ? '' : `<div class="row">${field('Servings', `<input type="number" inputmode="decimal" step="0.5" min="0.5" data-m="servings" data-type="num" value="${esc(m.servings)}">`)}
           ${needsProtein ? field(m.mode === 'text' ? 'Protein estimate (g)' : 'Protein per serving (g)', `<input type="number" inputmode="numeric" data-m="proteinG" data-type="num" value="${esc(m.proteinG == null ? '' : m.proteinG)}">`) : ''}</div>
-        ${r && needsProtein ? hint('Saved to the recipe for next time.') : ''}
+        ${r && needsProtein ? hint('Saved to the recipe for next time.') : ''}`}
         ${sheetFoot('save-log', 'Log it')}`;
     },
     protein(m) {
@@ -2693,7 +2800,8 @@
       return `<h2>${m.id ? 'Edit recipe' : 'New recipe'}</h2>
         ${field('Name', `<input type="text" data-m="draft.name" value="${esc(d.name)}">`)}
         <div class="row">${field('Serves', `<input type="number" inputmode="numeric" min="1" data-m="draft.servings" data-type="num" value="${esc(d.servings)}">`)}
-          ${field('Protein per serving (g)', `<input type="number" inputmode="numeric" data-m="draft.proteinPerServingG" data-type="num" value="${esc(d.proteinPerServingG == null ? '' : d.proteinPerServingG)}">`)}</div>
+          ${field('Protein per serving (g)', `<input type="number" inputmode="numeric" data-m="draft.proteinPerServingG" data-type="num" value="${esc(d.proteinPerServingG == null ? '' : d.proteinPerServingG)}" placeholder="${esc(draftCalc(d).g == null ? '' : draftCalc(d).g)}">`)}</div>
+        <p class="hint protein-calc">${esc(draftCalcText(d))}</p>
         ${field('Lactose', `<div class="seg">${Object.keys(LACTOSE).map(k => `<button class="${d.lactose === k ? 'on' : ''}" data-action="modal-pick" data-key="draft.lactose" data-value="${k}">${k === 'none' ? 'None' : k === 'low' ? 'Low' : 'Contains'}</button>`).join('')}</div>`)}
         ${field('Tags', `<div class="tags">${TAGS.map(t => `<button class="chip ${d.tags.includes(t) ? 'on' : ''}" data-action="toggle-tag" data-tag="${esc(t)}">${t}</button>`).join('')}</div>`)}
         <div class="field"><span>Ingredients (for the whole recipe)</span>
@@ -2717,6 +2825,7 @@
           ${aisleInput(d)}</div>
         <div class="row">${field('Larder location', locationSelect('draft.location', d.location || ''))}
           ${field('Recipe unit', `<input type="text" data-m="draft.defaultUnit" value="${esc(d.defaultUnit)}">`)}</div>
+        ${field(proteinLabel(d), `<input type="number" inputmode="decimal" min="0" step="any" data-m="draft.proteinIn" data-type="num" value="${esc(d.proteinIn == null ? '' : d.proteinIn)}" placeholder="Optional">`)}
         <div class="row">${field('Pack size', `<input type="number" inputmode="decimal" data-m="draft.packQty" data-type="num" data-rerender value="${esc(d.packQty == null ? '' : d.packQty)}" placeholder="e.g. 1">`)}
           ${field('Pack unit', `<input type="text" data-m="draft.packUnit" value="${esc(d.packUnit || '')}" placeholder="kg">`)}
           ${pack ? field('Price per pack ($)', `<input type="number" inputmode="decimal" step="0.01" data-m="draft.packPrice" data-type="num" value="${esc(d.packPrice == null ? '' : d.packPrice)}">`)
@@ -2811,7 +2920,7 @@
       // The right-hand column scales to however many serves you type in; it starts at the planned cook.
       if (m.scale === undefined) m.scale = cook || r.servings || 1;
       return `<h2>${esc(r.name)} ${editIcon('edit-recipe', r.id)}</h2>
-        <p>${lactoseBadge(r)} <span class="muted">${r.proteinPerServingG != null ? `${r.proteinPerServingG} g protein per serve` : ''}${r.tags.length ? (r.proteinPerServingG != null ? ' · ' : '') + esc(r.tags.join(', ')) : ''}</span></p>
+        <p>${lactoseBadge(r)} <span class="muted">${proteinPer(r) != null ? `${proteinPer(r)} g protein per serve` : ''}${r.tags.length ? (proteinPer(r) != null ? ' · ' : '') + esc(r.tags.join(', ')) : ''}</span></p>
         ${cook ? `<p class="cook-head"><b>Cooking ${cook} serves</b>${m.why ? `<br><span class="muted">${esc(m.why)}</span>` : ''}</p>` : ''}
         <h3>Ingredients</h3>
         <table class="ing-table"><thead><tr><th></th><th>1 serve</th>
@@ -2883,7 +2992,8 @@
   function startEat(slot, item) {
     const date = ui.date, { plan, i } = locateDay(date), sl = findItem(plan.days[i], slot, item), r = resolveItem(plan, i, slot, sl);
     if (!r) return;
-    if (r.recipe && r.recipe.proteinPerServingG == null) return openModal({ type: 'protein', recipeId: r.recipe.id, then: { restartEat: { slot, item } }, proteinG: null });
+    if (r.kind === 'ingredient') return logIngredient({ slot, item, planned: true }, r.ing, r.qty, r.unit);
+    if (r.recipe && proteinPer(r.recipe) == null) return openModal({ type: 'protein', recipeId: r.recipe.id, then: { restartEat: { slot, item } }, proteinG: null });
     if (!r.recipe) { addLog({ slot, item, text: r.label, servings: r.servings, proteinG: r.protein, planned: true }); return render(); }
     const amt = r.kind === 'recipe' && !sl.cooked ? (weekAlloc(mondayOf(date)).slotCook[itemKey(date, slot, item)] || 0) : 0;
     if (amt > 0) {
@@ -2922,6 +3032,14 @@
       onModalChange('recipeId');
       renderModal();
       if (!id) { const q = $('#pick-q'); if (q) q.focus(); }
+    },
+    'pick-ing'(el) {
+      const m = ui.modal, ing = el.dataset.id && byId('ingredients', el.dataset.id);
+      m.ingredientId = ing ? ing.id : '';
+      if (ing) { m.iq = ''; m.unit = unitChoices(ing).includes(ing.defaultUnit) ? ing.defaultUnit : unitChoices(ing)[0]; }
+      renderModal();
+      const f = ing ? $('#modal [data-m="qty"]') : $('#ing-q');
+      if (f) f.focus();
     },
     'modal-pick'(el) {
       const v = el.dataset.value;
@@ -3025,15 +3143,24 @@
       if (!m) return;
       const n = Number(m.servings) || 1;
       let fields;
+      if (m.mode === 'ingredient') {
+        const ing = byId('ingredients', m.ingredientId);
+        if (!ing) return toast('Choose an ingredient');
+        if (!(Number(m.qty) > 0)) return toast('How much?');
+        saveIngProtein(ing, m.ingP);
+        ui.modal = null;
+        logIngredient({ slot: m.slot, ...(m.extra ? {} : { item: m.item }), planned: false, extra: m.extra }, ing, Number(m.qty), m.unit || ing.defaultUnit || '');
+        return;
+      }
       if (m.mode === 'recipe') {
         const r = byId('recipes', m.recipeId);
         if (!r) return toast('Choose a recipe');
-        if (r.proteinPerServingG == null) {
+        if (proteinPer(r) == null) {
           if (m.proteinG == null) return toast('Enter the protein per serving');
           r.proteinPerServingG = m.proteinG; put('recipes', r);
         }
         const taken = takePortions(r.id, n), got = taken.reduce((t, u) => t + u.qty, 0);
-        fields = { recipeId: r.id, proteinG: round(r.proteinPerServingG * n), draw: Math.max(0, n - got) / (r.servings || 1), ...(taken.length ? { portionsUsed: taken } : {}) };
+        fields = { recipeId: r.id, proteinG: round(proteinPer(r) * n), draw: Math.max(0, n - got) / (r.servings || 1), ...(taken.length ? { portionsUsed: taken } : {}) };
       } else {
         if (!String(m.text || '').trim()) return toast('Say what you ate');
         fields = { text: m.text.trim(), proteinG: m.proteinG };
@@ -3077,7 +3204,8 @@
         return;
       }
       openModal({
-        type: 'slot', day, slot, item: s.id || null, mode: s.leftoverOf ? 'leftover' : s.text != null ? 'text' : 'recipe',
+        type: 'slot', day, slot, item: s.id || null, mode: s.ingredientId ? 'ingredient' : s.leftoverOf ? 'leftover' : s.text != null ? 'text' : 'recipe',
+        ingredientId: s.ingredientId || '', qty: s.qty == null ? null : s.qty, unit: s.unit || '',
         recipeId: s.recipeId || '', servings: s.servings || 1, cook: s.cook || null,
         src: s.leftoverOf ? `${s.leftoverOf.day}|${s.leftoverOf.slot}|${s.leftoverOf.item}` : '', freezer: !!s.freezer, text: s.text || '', proteinG: s.proteinG == null ? null : s.proteinG,
       });
@@ -3088,6 +3216,12 @@
       if (m.mode === 'recipe') {
         if (!m.recipeId) return toast('Choose a recipe');
         v = { recipeId: m.recipeId, servings: Number(m.servings) || 1, cook: m.cook || null };
+      } else if (m.mode === 'ingredient') {
+        const ing = byId('ingredients', m.ingredientId);
+        if (!ing) return toast('Choose an ingredient');
+        if (!(Number(m.qty) > 0)) return toast('How much?');
+        saveIngProtein(ing, m.ingP);
+        v = { ingredientId: ing.id, qty: Number(m.qty), unit: m.unit || ing.defaultUnit || '' };
       } else if (m.mode === 'leftover') {
         if (!m.src) return toast('Choose where the leftovers come from');
         const [d, k, item] = m.src.split('|');
@@ -3378,7 +3512,7 @@
       if (!confirm(used ? 'This recipe is in a week plan or template. Delete it anyway?' : 'Delete this recipe?')) return;
       remove('recipes', id); closeModal();
     },
-    'edit-ingredient'(el) { const i = byId('ingredients', el.dataset.id); openModal({ type: 'ingredient', id: i.id, draft: { ...clone(i), aisle: aisleAt(i, i.store).aisle, flavoursText: flavoursOf(i).join('\n') } }); },
+    'edit-ingredient'(el) { const i = byId('ingredients', el.dataset.id); openModal({ type: 'ingredient', id: i.id, draft: { ...clone(i), aisle: aisleAt(i, i.store).aisle, flavoursText: flavoursOf(i).join('\n'), proteinIn: hasNum(i[proteinField(i)]) ? Number(i[proteinField(i)]) : null } }); },
     'save-ingredient'() {
       const m = ui.modal, d = m.draft, i = byId('ingredients', m.id);
       if (!String(d.name || '').trim()) return toast('Name it');
@@ -3392,13 +3526,16 @@
       if (pq && pu) Object.assign(i, { packQty: pq, packUnit: pu, packPrice: hasNum(d.packPrice) ? Number(d.packPrice) : null });
       else { delete i.packQty; delete i.packUnit; }
       if (d.cookFromFrozen) i.cookFromFrozen = true; else delete i.cookFromFrozen;
-      delete i.flavoursText;
+      delete i.proteinPer100g; delete i.proteinEach;
+      if (hasNum(d.proteinIn) && Number(d.proteinIn) >= 0) i[proteinField(i)] = Number(d.proteinIn);
+      delete i.flavoursText; delete i.proteinIn;
       put('ingredients', i); closeModal();
     },
     'delete-ingredient'() {
       const id = ui.modal.id;
-      if (S.recipes.some(r => r.ingredients.some(x => x.ingredientId === id)) || S.pantryItems.some(p => p.ingredientId === id))
-        return toast('Used in a recipe or the larder; remove it there first');
+      if (S.recipes.some(r => r.ingredients.some(x => x.ingredientId === id)) || S.pantryItems.some(p => p.ingredientId === id)
+        || S.weekPlans.some(p => planItems(p).some(({ x }) => x.ingredientId === id)))
+        return toast('Used in a recipe, a meal plan or the larder; remove it there first');
       if (!confirm('Delete this ingredient?')) return;
       remove('ingredients', id); closeModal();
     },
@@ -3620,6 +3757,8 @@
       setPath(ui.modal, el.dataset.m, v);
       // The unit price follows the amount and price as they're typed (no redraw, so the keyboard stays up).
       const up = ui.modal.type === 'item' && $('#modal .unit-price');
+      const pc = ui.modal.type === 'recipe' && $('#modal .protein-calc');
+      if (pc && /^draft\.(servings|ingredients\.\d+\.(name|qty|unit))$/.test(el.dataset.m)) pc.textContent = draftCalcText(ui.modal.draft);
       if (up && /^draft\.(price|qty|unit|boughtQty|boughtUnit)$/.test(el.dataset.m)) {
         const d = ui.modal.draft;
         up.innerHTML = unitPriceLine(d, d.ingredientId && byId('ingredients', d.ingredientId));
@@ -3634,6 +3773,8 @@
           if (back) back.focus();
         });
       }
+    } else if (el.id === 'ing-q' && ui.modal && e.type === 'input') {
+      ui.modal.iq = el.value; $('#ing-list').innerHTML = ingRows(ui.modal);
     } else if (el.id === 'pick-q' && ui.modal && e.type === 'input') {
       // Input only: redrawing on blur's change event would swap the list out from under the tap.
       ui.modal.q = el.value; $('#pick-list').innerHTML = pickRows(ui.modal);

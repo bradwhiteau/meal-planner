@@ -2,6 +2,15 @@
 
 Earlier versions are described in the git log (each release commit starts with its version).
 
+## 2.25.0
+- **Eat an ingredient as it is:** a meal item, **+ Add food** and **Swap** have an **Ingredient** choice: search for it, say
+  how much, and Eaten takes it out of the larder (asking the flavour if there's a choice). The shopping list buys what's
+  planned.
+- **Protein on ingredients:** per 100 g (or 100 ml), or each for counted things like eggs. Set it on the ingredient sheet,
+  or when you first eat it. A recipe with its protein left blank adds it up from its ingredients; the recipe sheet shows
+  the sum, and a figure typed there still wins.
+- **Searching ingredients** matches any words in any order ("coles yog").
+
 ## 2.24.0
 - **Include run out items:** a tick box on the Shop tab. With it on, the list also buys everything the Larder has run out
   of, with no "Keep at least" needed: one pack, or what was bought last time. Off by default; shared phones share the choice.
