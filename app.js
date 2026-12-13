@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.25.0';
+  const APP_VERSION = '2.26.0';
   const SCHEMA_VERSION = 1;
   const $ = (sel, el = document) => el.querySelector(sel);
 
@@ -269,6 +269,45 @@
     const plan = viewPlan(weekStart);
     plan.days = days.map((d, i) => ({ date: addDays(weekStart, i), training: d.training, slots: freshSlots(d.slots) }));
     put('weekPlans', plan);
+  }
+
+  // "Same as yesterday": what a meal held the day before, as new plan items. From Today (`eaten`) it's what was eaten
+  // there (planned, swapped or extra; not skipped), else what was planned; from the week, the plan. Leftovers stay
+  // leftovers within a week; across weeks they become the recipe itself.
+  function itemsBefore(date, k, eaten) {
+    const prev = addDays(date, -1), fresh = x => (x.recipeId ? (byId('recipes', x.recipeId) ? { recipeId: x.recipeId, servings: x.servings || 1, cook: null } : null)
+      : x.ingredientId ? (byId('ingredients', x.ingredientId) ? { ingredientId: x.ingredientId, qty: x.qty, unit: x.unit } : null)
+      : x.text ? { text: x.text, proteinG: x.proteinG == null ? null : x.proteinG } : null);
+    if (eaten) {
+      const got = logsFor(prev).filter(l => l.slot === k && !l.skipped).map(fresh).filter(Boolean);
+      if (got.length) return got;
+    }
+    const { plan, i } = locateDay(prev);
+    if (i < 0) return [];
+    return itemsOf(plan.days[i], k).map(x => {
+      if (!x.leftoverOf) return fresh(x);
+      if (mondayOf(prev) === mondayOf(date)) return { leftoverOf: { ...x.leftoverOf }, servings: x.servings || 1, freezer: !!x.freezer };
+      const r = resolveItem(plan, i, k, x);
+      return r && r.recipe ? { recipeId: r.recipe.id, servings: x.servings || 1, cook: null } : null;
+    }).filter(Boolean);
+  }
+  // Adds items to a meal's plan; returns their names.
+  function addItems(date, k, items) {
+    const { plan, i } = locateDay(date), list = itemsOf(plan.days[i], k);
+    items.forEach(x => list.push({ ...x, id: newItemId() }));
+    plan.days[i].slots[k] = list;
+    put('weekPlans', plan);
+    return items.map(x => itemName(resolveItem(plan, i, k, x)));
+  }
+  const itemName = r => (r.kind === 'ingredient' ? `${r.label} ${r.sub}` : r.label);
+  // The "Same as yesterday" button and the line naming what it adds.
+  function sameAsButton(date, k, eaten, action) {
+    const items = date ? itemsBefore(date, k, eaten) : [];
+    if (!items.length) return '';
+    const { plan, i } = locateDay(date);
+    const prev = addDays(date, -1);
+    return `<button class="btn wide" style="margin-top:12px" data-action="${action}">Same as ${eaten && prev === addDays(ui.today, -1) ? 'yesterday' : dowOf(prev)}</button>
+      ${hint(esc(items.map(x => itemName(resolveItem(plan, i, k, x))).join(', ')))}`;
   }
 
   // Later items in the same week eating leftovers of this one.
@@ -2720,6 +2759,7 @@
       const adding = !m.item && itemsOf(day, m.slot).length > 0;
       return `<h2>${adding ? 'Add to ' : ''}${WEEKDAY[m.day]} ${SLOT_LABEL[m.slot].toLowerCase()} <span class="muted">${fmtDate(day.date)}</span></h2>
         ${adding ? hint(`Already planned: ${itemsOf(day, m.slot).map(x => esc(resolveItem(plan, m.day, m.slot, x).label)).join(', ')}`) : ''}
+        ${m.item ? '' : sameAsButton(day.date, m.slot, false, 'same-as-day-before')}
         <div class="seg" style="margin-top:12px">${[['recipe', 'Recipe'], ['ingredient', 'Ingredient'], ['leftover', 'Leftovers'], ['text', 'Free text']].map(([k, l]) =>
           `<button class="${m.mode === k ? 'on' : ''}" data-action="modal-pick" data-key="mode" data-value="${k}">${l}</button>`).join('')}</div>
         ${body}
@@ -2777,7 +2817,8 @@
       const r = m.mode === 'recipe' && m.recipeId && byId('recipes', m.recipeId);
       const needsProtein = m.mode === 'text' || (r && proteinPer(r) == null);
       return `<h2>${m.extra ? 'Add food' : `Swap ${SLOT_LABEL[m.slot].toLowerCase()}`}</h2>
-        ${m.extra ? field('Meal', `<div class="seg">${SLOTS.map(k => `<button class="${m.slot === k ? 'on' : ''}" data-action="modal-pick" data-key="slot" data-value="${k}">${SLOT_LABEL[k]}</button>`).join('')}</div>`) : ''}
+        ${m.extra ? field('Meal', `<div class="seg">${SLOTS.map(k => `<button class="${m.slot === k ? 'on' : ''}" data-action="modal-pick" data-key="slot" data-value="${k}">${SLOT_LABEL[k]}</button>`).join('')}</div>`)
+          + sameAsButton(ui.date, m.slot, true, 'same-as-yesterday') : ''}
         <div class="seg" style="margin-top:12px">${[['recipe', 'Recipe'], ['ingredient', 'Ingredient'], ['text', 'Something else']].map(([k, l]) =>
           `<button class="${m.mode === k ? 'on' : ''}" data-action="modal-pick" data-key="mode" data-value="${k}">${l}</button>`).join('')}</div>
         ${m.mode === 'recipe' ? recipePicker(m) : m.mode === 'ingredient' ? ingredientFields(m)
@@ -3032,6 +3073,14 @@
       onModalChange('recipeId');
       renderModal();
       if (!id) { const q = $('#pick-q'); if (q) q.focus(); }
+    },
+    'same-as-yesterday'() {
+      const m = ui.modal, names = addItems(ui.date, m.slot, itemsBefore(ui.date, m.slot, true));
+      closeModal(); toast(`Added ${names.join(', ')}`);
+    },
+    'same-as-day-before'() {
+      const m = ui.modal, date = viewPlan(ui.week).days[m.day].date, names = addItems(date, m.slot, itemsBefore(date, m.slot, false));
+      closeModal(); toast(`Added ${names.join(', ')}`);
     },
     'pick-ing'(el) {
       const m = ui.modal, ing = el.dataset.id && byId('ingredients', el.dataset.id);

@@ -1364,6 +1364,50 @@
     t.eq('…and saves it', (await ing('yog')).proteinPer100g, 9);
   });
 
+  scenario('Same as yesterday: copy a meal from the day before (2.26.0)', async (c, t) => {
+    await c.importJson(patch({
+      ingredients: [mk('ban', { name: 'Banana', defaultUnit: 'each', store: 'Coles', aisle: '1', location: 'Fruit bowl' })],
+      recipes: [mk('shake', { name: 'WPI shake', servings: 1, proteinPerServingG: 36, lactose: 'low', tags: [], method: '', isShake: true, ingredients: [] }),
+        mk('cur', { name: 'Curry', servings: 4, proteinPerServingG: 30, lactose: 'none', tags: [], method: '', ingredients: [] })],
+      weekPlans: [weekPlan('w0', 0, {
+        0: { breakfast: [{ id: 'sh', recipeId: 'shake', servings: 1, cook: null }, { id: 'bn', ingredientId: 'ban', qty: 1, unit: 'each' }], dinner: [{ id: 'cu', recipeId: 'cur', servings: 1, cook: 2 }] },
+        1: { lunch: [{ id: 'lo', leftoverOf: { day: 0, slot: 'dinner', item: 'cu' }, servings: 1 }, { id: 'b2', ingredientId: 'ban', qty: 2, unit: 'each' }] },
+      })],
+      mealLogs: [mk('l1', { date: day(0), slot: 'breakfast', item: 'sh', recipeId: 'shake', text: null, servings: 1, proteinG: 36, planned: true, extra: false }),
+        mk('l2', { date: day(0), slot: 'breakfast', item: 'bn', recipeId: null, text: 'Skipped', servings: 1, proteinG: 0, planned: false, extra: false, skipped: true }),
+        mk('l3', { date: day(0), slot: 'breakfast', recipeId: null, text: 'Coffee', servings: 1, proteinG: 2, planned: false, extra: true })],
+    }));
+    const plan = async () => (await c.all('weekPlans')).find(p => p.id === 'w0');
+
+    // Today, + Add food: what was eaten in that meal the day before (not what was skipped).
+    await c.go(day(1));
+    await c.click('[data-action="add-to"][data-slot="breakfast"]', 60);
+    t.has('Add food offers the day before\'s breakfast', c.modalText(), 'Same as');
+    t.has('…naming what was eaten, not the skipped banana', c.modalText(), 'WPI shake, Coffee');
+    t.ok('…and not the banana', !/Banana/.test(c.modalText()));
+    await c.click('#modal [data-action="modal-pick"][data-key="slot"][data-value="dinner"]', 60);
+    t.has('Dinner had nothing eaten: the plan\'s curry instead', c.modalText(), 'Curry');
+    await c.click('#modal [data-action="modal-pick"][data-key="slot"][data-value="snack"]', 60);
+    t.ok('Nothing the day before: no button', !c.$('#modal [data-action="same-as-yesterday"]'));
+    await c.click('#modal [data-action="modal-pick"][data-key="slot"][data-value="breakfast"]', 60);
+    await c.click('#modal [data-action="same-as-yesterday"]', 120);
+    let w0 = await plan();
+    t.eq('Copied into Tuesday\'s breakfast plan', w0.days[1].slots.breakfast.map(x => x.recipeId || x.text), ['shake', 'Coffee']);
+    t.ok('…as new items, with their own ids', w0.days[1].slots.breakfast.every(x => x.id && x.id !== 'sh'));
+    t.eq('…waiting to be eaten', c.$$('.card.meal')[0].querySelectorAll('[data-action="eat"]').length, 2);
+
+    // Week: a new item's sheet copies the plan of the day before; leftovers stay leftovers in the same week.
+    await c.week(day(0));
+    await c.click('[data-action="edit-slot"][data-day="2"][data-slot="lunch"]', 60);
+    t.has('The week\'s sheet offers Tuesday\'s lunch', c.modalText(), 'Same as Tue');
+    t.has('…naming it, with amounts', c.modalText(), 'Curry, Banana × 2');
+    await c.click('#modal [data-action="same-as-day-before"]', 120);
+    w0 = await plan();
+    t.eq('Wednesday lunch: the leftovers and 2 bananas', w0.days[2].slots.lunch.map(x => x.leftoverOf ? `left:${x.leftoverOf.item}` : `${x.ingredientId}:${x.qty}`), ['left:cu', 'ban:2']);
+    await c.click(`[data-action="edit-slot"][data-item="${w0.days[2].slots.lunch[1].id}"]`, 60);
+    t.ok('Changing an item doesn\'t offer it', !c.$('#modal [data-action="same-as-day-before"]'));
+  });
+
   scenario('Use by: dates on larder stock, amber when close, red past use-by (2.19.0)', async (c, t) => {
     const off = n => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return ymd(d); };
     await c.importJson(patch({

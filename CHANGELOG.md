@@ -2,6 +2,11 @@
 
 Earlier versions are described in the git log (each release commit starts with its version).
 
+## 2.26.0
+- **Same as yesterday:** on Today, **+ Add food** has a **Same as yesterday** button that puts what you ate in that meal
+  yesterday (or what was planned, if nothing was logged) into today's plan, every item at once; then tap Eaten on each.
+  In the Week tab, adding to a meal offers the day before's plan the same way ("Same as Tue").
+
 ## 2.25.0
 - **Eat an ingredient as it is:** a meal item, **+ Add food** and **Swap** have an **Ingredient** choice: search for it, say
   how much, and Eaten takes it out of the larder (asking the flavour if there's a choice). The shopping list buys what's
