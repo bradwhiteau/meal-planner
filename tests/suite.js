@@ -1408,6 +1408,107 @@
     t.ok('Changing an item doesn\'t offer it', !c.$('#modal [data-action="same-as-day-before"]'));
   });
 
+  scenario('Whole tins: cooking rounds up to whole tins, halves and packs, and asks when it matters (2.27.0)', async (c, t) => {
+    await c.importJson(patch({
+      ingredients: [mk('beans', { name: 'Mexi beans', defaultUnit: 'tin', store: 'Coles', aisle: '5', useWhole: 'whole' }),
+        mk('onion', { name: 'Brown onion', defaultUnit: 'each', store: 'Coles', aisle: '1', useWhole: 'half' }),
+        mk('rice', { name: 'Basmati rice', defaultUnit: 'g', store: 'Coles', aisle: '6', packQty: 1, packUnit: 'kg', useWhole: 'half' }),
+        mk('tort', { name: 'Tortillas', defaultUnit: 'g', store: 'Coles', aisle: '3', packQty: 400, packUnit: 'g', useWhole: 'whole' }),
+        mk('chick', { name: 'Chicken thigh', defaultUnit: 'g', store: 'Butcher', aisle: 'Meat' }),
+        mk('avo', { name: 'Avocado', defaultUnit: 'each', store: 'Coles', aisle: '1', useWhole: 'half' }),
+        mk('corn', { name: 'Corn kernels', defaultUnit: 'tin', store: 'Coles', aisle: '5' })],
+      recipes: [mk('opc', { name: 'One pot chicken', servings: 1, proteinPerServingG: 45, lactose: 'none', tags: [], method: '',
+        ingredients: [{ ingredientId: 'chick', qty: 150, unit: 'g' }, { ingredientId: 'beans', qty: 0.3333, unit: 'tin' },
+          { ingredientId: 'onion', qty: 0.5, unit: 'each' }, { ingredientId: 'rice', qty: 500, unit: 'g' }, { ingredientId: 'corn', qty: 0.3333, unit: 'tin' }] }),
+        mk('tac', { name: 'Tacos', servings: 1, proteinPerServingG: 30, lactose: 'none', tags: [], method: '', ingredients: [{ ingredientId: 'avo', qty: 0.3, unit: 'each' }, { ingredientId: 'tort', qty: 150, unit: 'g' }] })],
+      weekPlans: [weekPlan('w0', 0, { 0: { dinner: [{ id: 'op', recipeId: 'opc', servings: 2, cook: 2 }] } }),
+        weekPlan('w1', 1, { 1: { dinner: [{ id: 't1', recipeId: 'tac', servings: 1, cook: 1 }] }, 2: { dinner: [{ id: 't2', recipeId: 'tac', servings: 1, cook: 1 }] },
+          3: { dinner: [{ id: 't3', recipeId: 'tac', servings: 1, cook: 1 }] } })],
+      pantryItems: [mk('pb', { ingredientId: 'beans', qty: 3, unit: 'tin' }), mk('po', { ingredientId: 'onion', qty: 2, unit: 'each' }),
+        mk('pr', { ingredientId: 'rice', qty: 2, unit: 'kg' }), mk('pc', { ingredientId: 'chick', qty: 1000, unit: 'g' }), mk('pk', { ingredientId: 'corn', qty: 3, unit: 'tin' })],
+    }));
+
+    // The recipe sheet: the rounded amount for the cook, with the exact one beside it; untouched ingredients as before.
+    await c.go(day(0));
+    await c.click(c.card('dinner').querySelector('[data-action="show-recipe"]'), 60);
+    const rows = () => c.$$('#modal .ing-table tbody tr').map(r => [...r.children].map(x => x.textContent.trim()).join(' | '));
+    t.eq('Cooking 2: beans round to the tin, the rest as they are', rows(), ['Chicken thigh | 150 g | 300 g', 'Mexi beans | 0.33 tin | 1 tin (0.67 tin)',
+      'Brown onion | 0.5 each | 1 each', 'Basmati rice | 500 g | 1 kg', 'Corn kernels | 0.33 tin | 0.67 tin']);
+    await c.set('#recipe-scale', '3');
+    t.eq('Typing 3 serves: 1.5 onions stay 1.5 (halves), the tin is exact', rows().slice(1, 3), ['Mexi beans | 0.33 tin | 1 tin', 'Brown onion | 0.5 each | 1.5 each']);
+    await c.click('[data-action="close-modal"]');
+
+    // Cooking takes the whole tin (and half a pack of rice) out of the larder, not two thirds of it.
+    await c.click(c.card('dinner').querySelector('[data-action="eat"]'), 120);
+    if (c.$('[data-action="save-cook"]')) await c.click('[data-action="save-cook"]', 200);
+    t.eq('Larder after cooking 2', await c.larder(), ['beans:2tin@', 'chick:700g@', 'corn:2.333tin@', 'onion:1each@', 'rice:1kg@']);
+    await c.click(c.card('dinner').querySelector('[data-action="undo-log"]'), 200);
+    t.eq('Undo puts exactly that back', await c.larder(), ['beans:3tin@', 'chick:1000g@', 'corn:3tin@', 'onion:2each@', 'rice:2kg@']);
+
+    // The list rounds each cook: three tacos nights at 0.3 avocado each use half an avocado each, so 1.5 → 2 to buy.
+    await c.shop(day(7)); await c.click('[data-action="regenerate"]', 300);
+    t.has('Avocados for three cooks of halves: 2', c.shopText('Avocado'), 'Avocado | 2');
+    t.has('Tortillas: a whole 400 g pack each cook, so 3 packs (not 2)', c.shopText('Tortillas'), '3 × 400 g');
+
+    // Planning: one pot chicken for 2 rounds the beans up by half, so it asks.
+    await c.week(day(0));
+    await c.click('[data-action="edit-slot"][data-day="3"][data-slot="dinner"]', 60);
+    await c.click('#modal [data-action="pick-recipe"][data-id="opc"]', 60);
+    await c.set('#modal [data-m="servings"]', '2');
+    await c.click('[data-action="save-slot"]', 120);
+    t.has('Asks about the worst one, the beans', c.modalText(), 'Mexi beans');
+    t.has('…saying what the serves take', c.modalText(), '2 serves take 0.67 tin');
+    t.has('…offering 3 serves to use the tin exactly', c.modalText(), 'Cook 3 serves | (1 spare)');
+    t.has('…or the whole tin in 2', c.modalText(), 'Use 1 tin in 2 serves');
+    t.lacks('…not about the corn, which is any amount', c.modalText(), 'Corn');
+    await c.click('[data-action="whole-back"]', 60);
+    t.has('Back returns to the meal, still filled in', c.modalText(), 'One pot chicken');
+    await c.click('[data-action="save-slot"]', 120);
+    await c.click('[data-action="whole-cook"]', 120);
+    let w0 = (await c.all('weekPlans')).find(p => p.id === 'w0');
+    t.eq('Cook 3: the meal cooks 3, eats 2', w0.days[3].slots.dinner.map(x => [x.recipeId, x.servings, x.cook]), [['opc', 2, 3]]);
+    t.ok('…and the sheet closed', c.$('#modal').hidden);
+
+    await c.click('[data-action="edit-slot"][data-day="4"][data-slot="dinner"]', 60);
+    await c.click('#modal [data-action="pick-recipe"][data-id="opc"]', 60);
+    await c.set('#modal [data-m="servings"]', '2');
+    await c.click('[data-action="save-slot"]', 120);
+    await c.click('[data-action="whole-keep"]', 120);
+    w0 = (await c.all('weekPlans')).find(p => p.id === 'w0');
+    t.eq('Whole tin in 2: saved as planned', w0.days[4].slots.dinner.map(x => [x.recipeId, x.servings, x.cook]), [['opc', 2, null]]);
+    await c.click(`[data-action="edit-slot"][data-item="${w0.days[4].slots.dinner[0].id}"]`, 60);
+    await c.click('[data-action="save-slot"]', 120);
+    t.ok('Saving it again unchanged doesn\'t ask again', c.$('#modal').hidden, c.modalText());
+
+    await c.week(day(7));
+    await c.click('[data-action="edit-slot"][data-day="5"][data-slot="dinner"]', 60);
+    await c.click('#modal [data-action="pick-recipe"][data-id="opc"]', 60);
+    await c.set('#modal [data-m="servings"]', '3');
+    await c.click('[data-action="save-slot"]', 120);
+    t.ok('3 serves uses whole tins: no question', c.$('#modal').hidden, c.modalText());
+
+    await c.click('[data-action="edit-slot"][data-day="6"][data-slot="dinner"]', 60);
+    await c.click('#modal [data-action="pick-recipe"][data-id="tac"]', 60);
+    await c.click('[data-action="save-slot"]', 120);
+    t.has('One serve of tacos: asks about the tortillas (150 g of a 400 g pack)', c.modalText(), 'Tortillas | 1 serve takes 150 g.');
+    t.has('…offering 8 serves, which use 3 packs exactly', c.modalText(), 'Cook 8 serves | (7 spare)');
+    await c.click('[data-action="whole-keep"]', 120);
+
+    // The ingredient sheet sets it; Any amount clears it. A bad value from a file is dropped.
+    await c.click('[data-action="menu"]', 40); await c.click('#modal [data-view="ingredients"]');
+    await c.click('[data-action="edit-ingredient"][data-id="beans"]', 60);
+    t.eq('Sheet shows Whole ones', c.$('#modal [data-m="draft.useWhole"]').value, 'whole');
+    await c.set('#modal [data-m="draft.useWhole"]', '');
+    await c.click('[data-action="save-ingredient"]', 120);
+    t.ok('Any amount: setting removed', !('useWhole' in (await c.all('ingredients')).find(i => i.id === 'beans')));
+    await c.click('[data-action="edit-ingredient"][data-id="chick"]', 60);
+    await c.set('#modal [data-m="draft.useWhole"]', 'whole');
+    t.has('Weighed with no pack size: says it needs one', c.modalText(), 'Add a pack size');
+    await c.click('[data-action="close-modal"]');
+    await c.importJson(patch({ ingredients: [mk('junk2', { name: 'Junk whole', defaultUnit: 'tin', store: 'Coles', aisle: '', useWhole: 'lots' })] }));
+    t.ok('Junk useWhole dropped', !('useWhole' in ((await c.all('ingredients')).find(i => i.id === 'junk2') || { useWhole: 1 })));
+  });
+
   scenario('Use by: dates on larder stock, amber when close, red past use-by (2.19.0)', async (c, t) => {
     const off = n => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return ymd(d); };
     await c.importJson(patch({

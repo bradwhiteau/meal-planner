@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '2.26.0';
+  const APP_VERSION = '2.27.0';
   const SCHEMA_VERSION = 1;
   const $ = (sel, el = document) => el.querySelector(sel);
 
@@ -61,6 +61,27 @@
   function norm(qty, unit) {
     const u = (unit || '').trim() || 'each', b = BASE[u.toLowerCase()];
     return b ? { qty: qty * b[1], unit: b[0], measured: true } : { qty, unit: u, measured: false };
+  }
+  // "Round up to" on an ingredient (`useWhole`: 'whole' or 'half'; missing = any amount, as before): cooking uses whole
+  // (or half) tins, onions, avocados, so nothing's left over. Counted units round to whole or half of that unit;
+  // weighed or measured ones to whole or half packs, when the ingredient has a pack size. Rounds up, ignoring a hair over.
+  const WHOLE_STEP = { whole: 1, half: 0.5 };
+  function roundUse(ing, qty, unit) {
+    const s = WHOLE_STEP[ing && ing.useWhole];
+    if (!s || !(qty > 0)) return qty;
+    const n = norm(qty, unit);
+    let step = s;
+    if (n.measured) {
+      const p = Number(ing.packQty) > 0 && ing.packUnit ? norm(Number(ing.packQty), ing.packUnit) : null;
+      if (!p || p.unit !== n.unit) return qty;
+      step = s * p.qty;
+    }
+    return round(Math.max(1, Math.ceil(n.qty / step - 0.01)) * step / norm(1, unit).qty, 3);
+  }
+  // One recipe line for `factor` × the recipe, rounded as above.
+  function cookUse(x, factor) {
+    const qty = (Number(x.qty) || 0) * factor;
+    return { qty: roundUse(byId('ingredients', x.ingredientId), qty, x.unit), raw: qty, unit: x.unit };
   }
   function fmtQty(qty, unit) {
     if (qty == null) return '';
@@ -335,6 +356,33 @@
     return parts.join(' · ');
   }
 
+  // Planning a recipe whose rounding to whole tins (onions, packs…) would add more than a quarter: what to ask.
+  // The line that rounds up the most, and the fewest serves above this cook (up to 12) that use it nearly exactly.
+  const WHOLE_ASK = 0.25;
+  function wholeAsk(m, v, old) {
+    const r = byId('recipes', v.recipeId);
+    if (!r || (old && old.recipeId === v.recipeId && old.servings === v.servings && (Number(old.cook) || null) === (Number(v.cook) || null))) return null;
+    // What it would cook once saved: the plan worked out with this meal in it (portions, earlier cooks and all).
+    const plan = viewPlan(ui.week), day = plan.days[m.day], was = day.slots[m.slot], tmp = { ...v, id: old ? old.id : '~whole' };
+    let amt;
+    try {
+      day.slots[m.slot] = old ? itemsOf(day, m.slot).map(x => (x === old ? tmp : x)) : [...itemsOf(day, m.slot), tmp];
+      amt = day.date ? weekAlloc(ui.week).slotCook[itemKey(day.date, m.slot, tmp.id)] : null;
+    } finally { if (was === undefined) delete day.slots[m.slot]; else day.slots[m.slot] = was; }
+    if (amt == null) amt = Number(v.cook) > 0 ? Number(v.cook) : plannedCook(plan, m.day, m.slot, m.item, r, v.servings);
+    if (!(amt > 0)) return null;
+    const extra = (x, k) => { const u = cookUse(x, k / (r.servings || 1)); return { x, ...u, extra: u.raw > 0 ? (u.qty - u.raw) / u.raw : 0 }; };
+    const worst = r.ingredients.filter(x => WHOLE_STEP[(byId('ingredients', x.ingredientId) || {}).useWhole])
+      .map(x => extra(x, amt)).sort((a, b) => b.extra - a.extra)[0];
+    if (!worst || worst.extra <= WHOLE_ASK + 0.001) return null;
+    let n = null;
+    for (const ok of [0.05, WHOLE_ASK]) {
+      for (let k = Math.floor(amt) + 1; k <= 12 && n == null; k++) if (extra(worst.x, k).extra <= ok + 0.001) n = k;
+      if (n != null) break;
+    }
+    return { amt, n, name: ingName(worst.x.ingredientId), raw: worst.raw, qty: worst.qty, unit: worst.x.unit };
+  }
+
   // What a meal being edited would cook with "Servings to cook" left blank (0 when earlier cooks or the Larder cover it).
   function autoCook(m, r) {
     const plan = viewPlan(ui.week), day = plan.days[m.day], sl = m.item && findItem(day, m.slot, m.item);
@@ -590,7 +638,7 @@
       const r = byId('recipes', s.recipeId); if (!r) continue;
       const f = amt / (r.servings || 1);
       for (const ing of r.ingredients) {
-        const n = norm(ing.qty * f, ing.unit), key = ing.ingredientId + '|' + n.unit;
+        const n = norm(cookUse(ing, f).qty, ing.unit), key = ing.ingredientId + '|' + n.unit;
         const cur = need.get(key) || { ingredientId: ing.ingredientId, unit: n.unit, qty: 0, measured: n.measured, recipes: new Set() };
         cur.qty += n.qty; cur.recipes.add(r.name); need.set(key, cur);
       }
@@ -868,7 +916,7 @@
   function drawRecipe(recipeId, factor) {
     const r = byId('recipes', recipeId);
     if (!r || !(factor > 0)) return [];
-    return r.ingredients.flatMap(x => pantryTake(x.ingredientId, (Number(x.qty) || 0) * factor, x.unit));
+    return r.ingredients.flatMap(x => pantryTake(x.ingredientId, cookUse(x, factor).qty, x.unit));
   }
   // Older records have no location: those go back to the ingredient's usual spot.
   const returnUsed = log => (log.pantryUsed || []).forEach(u => pantryAdd(u.ingredientId, u.qty, u.unit, isStr(u.location) ? u.location : undefined, flv(u)));
@@ -1053,7 +1101,7 @@
         if (note && !notes.has(r.recipe.id)) { notes.add(r.recipe.id); out.push({ key: 'note-' + r.recipe.id, text: `${note} (for tomorrow's ${r.label})` }); }
         const f = alloc.slotCook[key] / (r.recipe.servings || 1);
         for (const ing of r.recipe.ingredients) {
-          const n = norm((Number(ing.qty) || 0) * f, ing.unit), nk = ing.ingredientId + '|' + n.unit;
+          const n = norm(cookUse(ing, f).qty, ing.unit), nk = ing.ingredientId + '|' + n.unit;
           const cur = cookNeed.get(nk) || { ingredientId: ing.ingredientId, unit: n.unit, measured: n.measured, qty: 0 };
           cur.qty += n.qty; cookNeed.set(nk, cur);
         }
@@ -1223,6 +1271,7 @@
       if (r.location != null && !isStr(r.location)) delete r.location;
       if (!(Number(r.keepQty) > 0) || !isStr(r.keepUnit) || !r.keepUnit.trim()) { delete r.keepQty; delete r.keepUnit; }
       if (r.cookFromFrozen !== true) delete r.cookFromFrozen;
+      if (!WHOLE_STEP[r.useWhole]) delete r.useWhole;
       cleanAisles(r);
       if (r.flavours != null) { r.flavours = Array.isArray(r.flavours) ? r.flavours.filter(x => isStr(x) && x.trim()) : []; if (!r.flavours.length) delete r.flavours; }
       if (r.lastFlavour != null && !isStr(r.lastFlavour)) delete r.lastFlavour;
@@ -2171,6 +2220,10 @@
     return `<select data-m="${m}">${opts.map(u => `<option value="${esc(u)}" ${u === cur ? 'selected' : ''}>${esc(u)}${fits(u) ? '' : " (doesn't match recipes)"}</option>`).join('')}</select>`;
   }
   const locationSelect = (m, cur) => `<select data-m="${m}"><option value="">—</option>${[...new Set([...settings.locations, cur].filter(Boolean))].map(l => `<option ${l === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  // "Cooking uses": any amount, whole ones or halves (whole packs for weighed things).
+  const wholeSelect = d => { const c = counted(d);
+    return `<select data-m="draft.useWhole" data-rerender>${[['', 'Any amount'], ['whole', c ? 'Whole ones' : 'Whole packs'], ['half', c ? 'Halves' : 'Half packs']]
+      .map(([v, l]) => `<option value="${v}" ${(d.useWhole || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`; };
   const storeSelect = (m, cur) => `<select data-m="${m}" data-rerender>${[...new Set([...settings.stores, cur].filter(Boolean))].map(s => `<option ${s === cur ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>`;
   // A bare number (or number + letter) reads as "Aisle 13"; named aisles show as they are.
   const aisleLabel = a => (/^\d+[a-z]?$/i.test(String(a || '').trim()) ? `Aisle ${String(a).trim()}` : a);
@@ -2867,6 +2920,8 @@
         <div class="row">${field('Larder location', locationSelect('draft.location', d.location || ''))}
           ${field('Recipe unit', `<input type="text" data-m="draft.defaultUnit" value="${esc(d.defaultUnit)}">`)}</div>
         ${field(proteinLabel(d), `<input type="number" inputmode="decimal" min="0" step="any" data-m="draft.proteinIn" data-type="num" value="${esc(d.proteinIn == null ? '' : d.proteinIn)}" placeholder="Optional">`)}
+        ${field('Cooking uses', wholeSelect(d))}
+        ${d.useWhole && !counted(d) && !pack ? hint('Add a pack size so it can use whole packs.') : d.useWhole ? hint('Rounds up, so none is left over.') : ''}
         <div class="row">${field('Pack size', `<input type="number" inputmode="decimal" data-m="draft.packQty" data-type="num" data-rerender value="${esc(d.packQty == null ? '' : d.packQty)}" placeholder="e.g. 1">`)}
           ${field('Pack unit', `<input type="text" data-m="draft.packUnit" value="${esc(d.packUnit || '')}" placeholder="kg">`)}
           ${pack ? field('Price per pack ($)', `<input type="number" inputmode="decimal" step="0.01" data-m="draft.packPrice" data-type="num" value="${esc(d.packPrice == null ? '' : d.packPrice)}">`)
@@ -2954,6 +3009,14 @@
           <button class="btn ghost danger" data-action="delete-template" data-id="${t.id}">Delete</button></div>`).join('') : '<p>No templates yet. Plan a week, then Save as template.</p>'}
         <div class="sheet-foot"><span></span>${cancelBtn()}</div>`;
     },
+    whole(m) {
+      const amt = q => esc(fmtQty(round(norm(q, m.unit).qty, 2), norm(q, m.unit).unit)), serves = n => `${round(n, 2)} serve${n === 1 ? '' : 's'}`;
+      return `<div class="menu"><h2>${esc(m.name)}</h2>
+        <p>${serves(m.amt)} ${m.amt === 1 ? 'takes' : 'take'} ${amt(m.raw)}.</p>
+        ${m.n ? `<button class="btn wide primary" data-action="whole-cook" data-n="${m.n}">Cook ${m.n} serves <span class="muted">(${round(m.n - m.amt, 2)} spare)</span></button>` : ''}
+        <button class="btn wide" data-action="whole-keep">Use ${amt(m.qty)} in ${serves(m.amt)}</button>
+        <div class="sheet-foot"><span></span><button class="link quiet" data-action="whole-back">Back</button></div></div>`;
+    },
     recipeView(m) {
       const r = byId('recipes', m.id);
       if (!r) return `<h2>Recipe not found</h2><div class="sheet-foot"><span></span>${cancelBtn('Close')}</div>`;
@@ -2966,7 +3029,7 @@
         <h3>Ingredients</h3>
         <table class="ing-table"><thead><tr><th></th><th>1 serve</th>
           <th class="scale-th"><input id="recipe-scale" class="scale-in" type="number" inputmode="decimal" min="0" step="any" value="${esc(m.scale ?? '')}" aria-label="Serves to cook"> serves</th></tr></thead>
-          <tbody>${r.ingredients.map((x, i) => `<tr><td>${esc(ingName(x.ingredientId))}</td><td>${recipeAmt(r, x, 1)}</td><td class="scaled" data-i="${i}"><b>${recipeAmt(r, x, m.scale)}</b></td></tr>`).join('')}</tbody></table>
+          <tbody>${r.ingredients.map((x, i) => `<tr><td>${esc(ingName(x.ingredientId))}</td><td>${recipeAmt(r, x, 1)}</td><td class="scaled" data-i="${i}"><b>${recipeAmt(r, x, m.scale, true)}</b></td></tr>`).join('')}</tbody></table>
         ${r.nightBefore ? `<p><b>Night before:</b> ${esc(r.nightBefore)}</p>` : ''}
         ${r.method ? `<h3>Method</h3><p class="method">${esc(r.method)}</p>` : ''}
         <div class="sheet-foot"><span></span>${cancelBtn('Close')}</div>`;
@@ -2992,10 +3055,11 @@
   };
 
   // One ingredient's amount for k serves of a recipe (blank when k isn't a usable number).
-  function recipeAmt(r, x, k) {
+  // With `whole`, rounded up for an ingredient set to "Round up to", with the exact amount small beside it.
+  function recipeAmt(r, x, k, whole) {
     if (!(Number(k) > 0)) return '';
-    const n = norm((Number(x.qty) || 0) / (r.servings || 1) * Number(k), x.unit);
-    return esc(fmtQty(round(n.qty, 2), n.unit));
+    const u = cookUse(x, Number(k) / (r.servings || 1)), show = q => { const n = norm(q, x.unit); return esc(fmtQty(round(n.qty, 2), n.unit)); };
+    return whole && Math.abs(u.qty - u.raw) > 0.001 ? `${show(u.qty)} <small class="muted">(${show(u.raw)})</small>` : show(u.raw);
   }
 
   // Hooks for modal fields whose change affects other fields; returns true if the sheet needs redrawing.
@@ -3280,11 +3344,16 @@
         v = { text: m.text.trim(), proteinG: m.proteinG };
       }
       const day = plan.days[m.day], list = itemsOf(day, m.slot), old = m.item && findItem(day, m.slot, m.item);
+      if (v.recipeId && !m.wholeDone && !(old && old.cooked)) { const w = wholeAsk(m, v, old); if (w) return openModal({ type: 'whole', slot: m, ...w }); }
       if (v.recipeId && old && old.cooked && old.recipeId === v.recipeId) v.cooked = old.cooked;   // still the same cook
       if (old) list[list.indexOf(old)] = Object.assign(v, { id: old.id }); else list.push(Object.assign(v, { id: newItemId() }));
       day.slots[m.slot] = list;
       put('weekPlans', plan); closeModal();
     },
+    // "Cooking uses whole ones": cook more serves to use the whole tin, or put the whole tin in these serves.
+    'whole-cook'(el) { ui.modal = { ...ui.modal.slot, cook: Number(el.dataset.n), wholeDone: true }; actions['save-slot'](); },
+    'whole-keep'() { ui.modal = { ...ui.modal.slot, wholeDone: true }; actions['save-slot'](); },
+    'whole-back'() { openModal(ui.modal.slot); },
     'clear-slot'() {
       const m = ui.modal, plan = viewPlan(ui.week), day = plan.days[m.day], list = itemsOf(day, m.slot).filter(x => x.id !== m.item);
       if (list.length) day.slots[m.slot] = list; else delete day.slots[m.slot];
@@ -3575,6 +3644,7 @@
       if (pq && pu) Object.assign(i, { packQty: pq, packUnit: pu, packPrice: hasNum(d.packPrice) ? Number(d.packPrice) : null });
       else { delete i.packQty; delete i.packUnit; }
       if (d.cookFromFrozen) i.cookFromFrozen = true; else delete i.cookFromFrozen;
+      if (WHOLE_STEP[d.useWhole]) i.useWhole = d.useWhole; else delete i.useWhole;
       delete i.proteinPer100g; delete i.proteinEach;
       if (hasNum(d.proteinIn) && Number(d.proteinIn) >= 0) i[proteinField(i)] = Number(d.proteinIn);
       delete i.flavoursText; delete i.proteinIn;
@@ -3831,7 +3901,7 @@
       // Only the scaled cells change, so the box keeps focus (and the keyboard stays up) while typing.
       const m = ui.modal, r = byId('recipes', m.id);
       m.scale = el.value === '' ? null : Number(el.value);
-      document.querySelectorAll('#modal td.scaled').forEach(td => { td.innerHTML = `<b>${recipeAmt(r, r.ingredients[td.dataset.i], m.scale)}</b>`; });
+      document.querySelectorAll('#modal td.scaled').forEach(td => { td.innerHTML = `<b>${recipeAmt(r, r.ingredients[td.dataset.i], m.scale, true)}</b>`; });
     } else if (el.id === 'recipe-q') {
       ui.recipeQuery = el.value; $('#recipe-list').innerHTML = recipeList();
     } else if (el.id === 'larder-q') {

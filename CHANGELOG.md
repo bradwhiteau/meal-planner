@@ -2,6 +2,14 @@
 
 Earlier versions are described in the git log (each release commit starts with its version).
 
+## 2.27.0
+- **Whole tins, no leftover bits:** an ingredient can say **Cooking uses**: whole ones or halves (whole or half packs for
+  weighed things with a pack size). Cooking then rounds it up (two thirds of a tin of Mexi beans uses the tin, 1.5 onions
+  use 2), and the Larder, the shopping list and the recipe sheet all go by the rounded amount. Any amount (the default)
+  works as before.
+- **Asks when it matters:** planning a recipe where rounding up adds more than a quarter (one pot chicken for 2 takes ⅔ of
+  a tin) asks once: cook more serves to use the whole tin ("Cook 3 serves"), or put the whole tin in the serves planned.
+
 ## 2.26.0
 - **Same as yesterday:** on Today, **+ Add food** has a **Same as yesterday** button that puts what you ate in that meal
   yesterday (or what was planned, if nothing was logged) into today's plan, every item at once; then tap Eaten on each.

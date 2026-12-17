@@ -79,6 +79,10 @@ Google will warn that the app isn't verified (it's your own, in Testing mode): t
   tuna mornay as well. Those later meals read "leftovers from Sun dinner". Change **Portions made** on the cook sheet if you
   made fewer, and the next one cooks its own. Breakfasts, snacks, shakes and rice-cooker recipes cook each time.
 - **Spread the cooking:** the Week tab shows each day's cooks (🍳) and flags a day with more than one in orange.
+- **Whole tins, onions, avocados:** edit an ingredient and set **Cooking uses** to **Whole ones** or **Halves** (for weighed
+  things with a pack size, whole or half packs). Cooking rounds it up so nothing's left over: ⅔ of a tin uses the tin. When
+  planning a meal would round up by more than a quarter, it asks: cook more serves to use it all, or use it all in these
+  serves. The recipe sheet shows the rounded amount, with the exact one small beside it.
 - **How much to put in:** tap a meal's name on Today to open its recipe. Each ingredient shows for **1 serve**; a meal you're
   cooking adds a **Cooking 6** column with the amounts for the whole cook, and says what they're for (this meal, leftovers,
   spare for the larder).
